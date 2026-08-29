@@ -1,0 +1,737 @@
+import ApplicationServices
+import Cocoa
+import Foundation
+import Network
+
+private let helperVersion = "0.5.3"
+private let maximumRequestAgeMs: Double = 5_000
+private var functionKeyMonitorAvailable = false
+private let excludedBundleIds = Set([
+    "local.minkyu.CodexVoiceControl",
+    "local.minkyu.CodexVoiceActionHelper",
+])
+
+private struct Request: Decodable {
+    let id: String
+    let type: String
+    let text: String?
+    let key: String?
+    let modifiers: [String]?
+    let targetBundleIds: [String]?
+    let targetContextId: String?
+    let timestampMs: Double?
+}
+
+private struct Response: Encodable {
+    let id: String
+    let ok: Bool
+    let trusted: Bool?
+    let version: String?
+    let fnMonitorAvailable: Bool?
+    let error: String?
+}
+
+private struct BridgeEvent: Encodable {
+    let type: String
+    let state: String
+    let targetBundleId: String?
+    let targetContextId: String?
+    let timestampMs: Double
+}
+
+private func encodedLine<T: Encodable>(_ value: T) -> Data? {
+    guard var data = try? JSONEncoder().encode(value) else { return nil }
+    data.append(0x0A)
+    return data
+}
+
+private func sendToStdout(_ response: Response) {
+    guard let data = encodedLine(response) else { return }
+    FileHandle.standardOutput.write(data)
+}
+
+private func trusted(prompt: Bool) -> Bool {
+    if !prompt {
+        return AXIsProcessTrusted()
+    }
+    let option = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    return AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
+}
+
+private func validateFreshness(_ timestampMs: Double?) -> String? {
+    guard let timestampMs else { return "Missing request timestamp." }
+    let age = abs(Date().timeIntervalSince1970 * 1_000 - timestampMs)
+    return age <= maximumRequestAgeMs ? nil : "Expired action request."
+}
+
+private func validateForegroundTarget(_ bundleIds: [String]?) -> String? {
+    guard let bundleIds, !bundleIds.isEmpty else { return "Missing target allowlist." }
+    guard let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
+        return "No frontmost application."
+    }
+    return bundleIds.contains(frontmost) ? nil : "Frontmost application is not allowlisted."
+}
+
+private func attributeIsSettable(_ element: AXUIElement, _ attribute: CFString) -> Bool {
+    var settable = DarwinBoolean(false)
+    return AXUIElementIsAttributeSettable(element, attribute, &settable) == .success &&
+        settable.boolValue
+}
+
+private func elementProcessId(_ element: AXUIElement) -> pid_t? {
+    var pid: pid_t = 0
+    return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+}
+
+private func isEditableElement(_ element: AXUIElement, expectedPid: pid_t? = nil) -> Bool {
+    if let expectedPid, elementProcessId(element) != expectedPid { return false }
+    var roleValue: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(
+        element,
+        kAXRoleAttribute as CFString,
+        &roleValue
+    ) == .success else {
+        return false
+    }
+    let role = roleValue as? String
+    let editableRoles = Set(["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"])
+    return editableRoles.contains(role ?? "") ||
+        attributeIsSettable(element, kAXSelectedTextRangeAttribute as CFString)
+}
+
+private func focusedEditableElement(in root: AXUIElement, expectedPid: pid_t? = nil) -> AXUIElement? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(
+        root,
+        kAXFocusedUIElementAttribute as CFString,
+        &value
+    ) == .success, let value else {
+        return nil
+    }
+
+    let element = unsafeBitCast(value, to: AXUIElement.self)
+    return isEditableElement(element, expectedPid: expectedPid) ? element : nil
+}
+
+private func focusedEditableElement() -> AXUIElement? {
+    focusedEditableElement(in: AXUIElementCreateSystemWide())
+}
+
+private func editableTextValue(_ element: AXUIElement) -> String? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(
+        element,
+        kAXValueAttribute as CFString,
+        &value
+    ) == .success else {
+        return nil
+    }
+    return value as? String
+}
+
+private func waitForTextValueChange(
+    from previous: String,
+    element: AXUIElement,
+    attempts: Int = 40
+) -> Bool {
+    for _ in 0..<attempts {
+        usleep(5_000)
+        if let current = editableTextValue(element), current != previous {
+            return true
+        }
+    }
+    return false
+}
+
+private func focusForBackgroundEditing(_ element: AXUIElement) -> Bool {
+    guard attributeIsSettable(element, kAXFocusedAttribute as CFString) else {
+        return false
+    }
+    let result = AXUIElementSetAttributeValue(
+        element,
+        kAXFocusedAttribute as CFString,
+        kCFBooleanTrue
+    ) == .success
+    if result {
+        // Chromium turns AXFocused into an asynchronous kFocus edit action.
+        usleep(5_000)
+    }
+    return result
+}
+
+private func replaceSelectedTextUsingAccessibility(
+    _ text: String,
+    element: AXUIElement,
+    previousValue: String?
+) -> Bool {
+    guard !text.isEmpty,
+          attributeIsSettable(element, kAXSelectedTextAttribute as CFString) else {
+        return false
+    }
+    let accepted = AXUIElementSetAttributeValue(
+        element,
+        kAXSelectedTextAttribute as CFString,
+        text as CFString
+    ) == .success
+    guard accepted else { return false }
+    guard let previousValue else { return true }
+    return waitForTextValueChange(from: previousValue, element: element)
+}
+
+private func postUnicodeEvent(
+    _ text: String,
+    source: CGEventSource,
+    toPid pid: pid_t?
+) -> Bool {
+    let units = Array(text.utf16)
+    guard !units.isEmpty,
+          let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+        return false
+    }
+
+    units.withUnsafeBufferPointer { buffer in
+        guard let baseAddress = buffer.baseAddress else { return }
+        keyDown.keyboardSetUnicodeString(stringLength: units.count, unicodeString: baseAddress)
+        keyUp.keyboardSetUnicodeString(stringLength: units.count, unicodeString: baseAddress)
+    }
+    if let pid {
+        keyDown.postToPid(pid)
+        keyUp.postToPid(pid)
+    } else {
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+    return true
+}
+
+private func postUnicode(_ text: String, toPid pid: pid_t? = nil) -> Bool {
+    guard !text.isEmpty,
+          let source = CGEventSource(stateID: .hidSystemState) else {
+        return false
+    }
+
+    guard let pid else {
+        // This is the original, known-good foreground path.
+        return postUnicodeEvent(text, source: source, toPid: nil)
+    }
+
+    // Process-targeted Quartz delivery is a keyboard-event stream, not a text
+    // insertion API. Electron can consume only the first grapheme when a whole
+    // sentence is attached to one background event. Give every grapheme its own
+    // key-down/up pair and a small queueing gap so the inactive renderer observes
+    // the same ordered input sequence as foreground typing.
+    let graphemes = text.map { String($0) }
+    for (index, grapheme) in graphemes.enumerated() {
+        guard postUnicodeEvent(grapheme, source: source, toPid: pid) else {
+            return false
+        }
+        if index + 1 < graphemes.count {
+            usleep(1_000)
+        }
+    }
+    return true
+}
+
+private func postHotkey(key: String, modifiers: [String], toPid pid: pid_t? = nil) -> Bool {
+    let keyCodes: [String: CGKeyCode] = [
+        "return": 36,
+        "escape": 53,
+        "tab": 48,
+        "space": 49,
+    ]
+    guard let code = keyCodes[key],
+          let source = CGEventSource(stateID: .hidSystemState),
+          let keyDown = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
+        return false
+    }
+
+    var flags: CGEventFlags = []
+    for modifier in modifiers {
+        switch modifier {
+        case "command": flags.insert(.maskCommand)
+        case "option": flags.insert(.maskAlternate)
+        case "control": flags.insert(.maskControl)
+        case "shift": flags.insert(.maskShift)
+        default: break
+        }
+    }
+    keyDown.flags = flags
+    keyUp.flags = flags
+    if let pid {
+        keyDown.postToPid(pid)
+        keyUp.postToPid(pid)
+    } else {
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+    return true
+}
+
+private final class CapturedTarget {
+    let id = UUID().uuidString.lowercased()
+    let bundleId: String
+    let pid: pid_t
+    private let applicationElement: AXUIElement
+    private var editableElement: AXUIElement
+
+    init(bundleId: String, pid: pid_t, element: AXUIElement) {
+        self.bundleId = bundleId
+        self.pid = pid
+        self.applicationElement = AXUIElementCreateApplication(pid)
+        self.editableElement = element
+        _ = AXUIElementSetMessagingTimeout(applicationElement, 0.8)
+        _ = AXUIElementSetMessagingTimeout(editableElement, 0.8)
+    }
+
+    func resolveElement() -> AXUIElement? {
+        guard let running = NSRunningApplication(processIdentifier: pid),
+              !running.isTerminated,
+              running.bundleIdentifier == bundleId else {
+            return nil
+        }
+        if isEditableElement(editableElement, expectedPid: pid) {
+            return editableElement
+        }
+        guard let replacement = focusedEditableElement(
+            in: applicationElement,
+            expectedPid: pid
+        ) else {
+            return nil
+        }
+        _ = AXUIElementSetMessagingTimeout(replacement, 0.8)
+        editableElement = replacement
+        return replacement
+    }
+}
+
+private struct ResolvedTarget {
+    let target: CapturedTarget?
+    let element: AXUIElement?
+    let error: String?
+}
+
+private final class TargetRegistry {
+    private var active: CapturedTarget?
+
+    func captureFrontmost() -> CapturedTarget? {
+        // A second Fn press ends a continuous session. Keep the original target
+        // until main explicitly releases it, even if another app is frontmost.
+        if let active { return active }
+        guard trusted(prompt: false),
+              let application = NSWorkspace.shared.frontmostApplication,
+              let bundleId = application.bundleIdentifier,
+              !excludedBundleIds.contains(bundleId) else {
+            return nil
+        }
+        let pid = application.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(appElement, 0.8)
+        guard let element = focusedEditableElement(in: appElement, expectedPid: pid) else {
+            return nil
+        }
+        let captured = CapturedTarget(bundleId: bundleId, pid: pid, element: element)
+        active = captured
+        return captured
+    }
+
+    func resolve(contextId: String?, allowedBundleIds: [String]?) -> ResolvedTarget {
+        guard let contextId, !contextId.isEmpty else {
+            return ResolvedTarget(target: nil, element: nil, error: "Missing captured target context.")
+        }
+        guard let allowedBundleIds, !allowedBundleIds.isEmpty else {
+            return ResolvedTarget(target: nil, element: nil, error: "Missing target allowlist.")
+        }
+        guard let active, active.id == contextId else {
+            return ResolvedTarget(target: nil, element: nil, error: "Captured target has expired.")
+        }
+        guard allowedBundleIds.contains(active.bundleId) else {
+            return ResolvedTarget(target: nil, element: nil, error: "Captured target is not allowlisted.")
+        }
+        guard let element = active.resolveElement() else {
+            self.active = nil
+            return ResolvedTarget(target: nil, element: nil, error: "Captured text field is no longer available.")
+        }
+        return ResolvedTarget(target: active, element: element, error: nil)
+    }
+
+    func release(contextId: String?) {
+        guard let contextId, active?.id == contextId else { return }
+        active = nil
+    }
+}
+
+private let targetRegistry = TargetRegistry()
+
+private func dispatchPid(for target: CapturedTarget) -> pid_t? {
+    // Preserve the original foreground typing path exactly. When the user moves
+    // to another app, route the same keyboard event only to the captured process.
+    // Never rewrite AXValue: controlled Electron contenteditables can reset their
+    // AX selection to zero and reconcile direct value mutations out of the DOM.
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+        ? nil
+        : target.pid
+}
+
+private func insertTextIntoCapturedTarget(
+    _ text: String,
+    target: CapturedTarget,
+    element: AXUIElement
+) -> Bool {
+    guard let backgroundPid = dispatchPid(for: target) else {
+        return postUnicode(text)
+    }
+
+    // Chromium maps AXSelectedText writes to kReplaceSelectedText, preserving
+    // its DOM/editor state and advancing the real selection. This is distinct
+    // from the destructive AXValue replacement that caused the cursor-zero
+    // regression. Per-grapheme process events remain a compatibility fallback.
+    let previousValue = editableTextValue(element)
+    _ = focusForBackgroundEditing(element)
+    if replaceSelectedTextUsingAccessibility(
+        text,
+        element: element,
+        previousValue: previousValue
+    ) {
+        return true
+    }
+
+    guard postUnicode(text, toPid: backgroundPid) else { return false }
+    guard let previousValue else { return true }
+    return waitForTextValueChange(from: previousValue, element: element)
+}
+
+private func handle(_ request: Request) -> Response {
+    switch request.type {
+    case "status":
+        return Response(
+            id: request.id,
+            ok: true,
+            trusted: trusted(prompt: false),
+            version: helperVersion,
+            fnMonitorAvailable: functionKeyMonitorAvailable,
+            error: nil
+        )
+    case "requestAccessibility":
+        return Response(
+            id: request.id,
+            ok: true,
+            trusted: trusted(prompt: true),
+            version: helperVersion,
+            fnMonitorAvailable: functionKeyMonitorAvailable,
+            error: nil
+        )
+    case "insertText":
+        guard trusted(prompt: false) else {
+            return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
+        }
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard let text = request.text, !text.isEmpty, text.count <= 10_000 else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Text insertion payload is invalid.")
+        }
+        if request.targetContextId != nil {
+            let resolved = targetRegistry.resolve(
+                contextId: request.targetContextId,
+                allowedBundleIds: request.targetBundleIds
+            )
+            if let error = resolved.error {
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+            }
+            guard let target = resolved.target,
+                  let element = resolved.element,
+                  insertTextIntoCapturedTarget(
+                    text,
+                    target: target,
+                    element: element
+                  ) else {
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background text insertion failed.")
+            }
+            return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+        }
+        if let error = validateForegroundTarget(request.targetBundleIds) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard focusedEditableElement() != nil, postUnicode(text) else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Text insertion failed.")
+        }
+        return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+    case "hotkey":
+        guard trusted(prompt: false) else {
+            return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
+        }
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard let key = request.key else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Hotkey dispatch failed.")
+        }
+        if request.targetContextId != nil {
+            let resolved = targetRegistry.resolve(
+                contextId: request.targetContextId,
+                allowedBundleIds: request.targetBundleIds
+            )
+            if let error = resolved.error {
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+            }
+            guard let target = resolved.target,
+                  resolved.element != nil,
+                  postHotkey(
+                    key: key,
+                    modifiers: request.modifiers ?? [],
+                    toPid: dispatchPid(for: target)
+                  ) else {
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey dispatch failed.")
+            }
+            return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+        }
+        if let error = validateForegroundTarget(request.targetBundleIds) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard postHotkey(key: key, modifiers: request.modifiers ?? []) else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Hotkey dispatch failed.")
+        }
+        return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+    case "releaseTarget":
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, trusted: trusted(prompt: false), version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        targetRegistry.release(contextId: request.targetContextId)
+        return Response(id: request.id, ok: true, trusted: trusted(prompt: false), version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+    default:
+        return Response(id: request.id, ok: false, trusted: nil, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Unknown helper request.")
+    }
+}
+
+private final class FunctionKeyMonitor {
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var pressed = false
+    private let onStateChange: (Bool) -> Void
+
+    init(onStateChange: @escaping (Bool) -> Void) {
+        self.onStateChange = onStateChange
+    }
+
+    func start() -> Bool {
+        guard eventTap == nil else { return true }
+        let mask = CGEventMask(1) << CGEventType.flagsChanged.rawValue
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: FunctionKeyMonitor.callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            return false
+        }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        eventTap = tap
+        runLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
+    }
+
+    func stop() {
+        if pressed {
+            pressed = false
+            onStateChange(false)
+        }
+        if let runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        }
+        if let eventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+            CFMachPortInvalidate(eventTap)
+        }
+        runLoopSource = nil
+        eventTap = nil
+    }
+
+    private func receive(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
+            return
+        }
+        guard type == .flagsChanged else { return }
+        let next = event.flags.contains(.maskSecondaryFn)
+        guard next != pressed else { return }
+        pressed = next
+        onStateChange(next)
+    }
+
+    private static let callback: CGEventTapCallBack = { _, type, event, userInfo in
+        if let userInfo {
+            let monitor = Unmanaged<FunctionKeyMonitor>
+                .fromOpaque(userInfo)
+                .takeUnretainedValue()
+            monitor.receive(type: type, event: event)
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+private final class LoopbackBridge {
+    private let token: String
+    private let connection: NWConnection
+    private var receiveBuffer = Data()
+    private var functionKeyMonitor: FunctionKeyMonitor?
+    private var targetBundleId: String?
+    private var targetContextId: String?
+    private var becameReady = false
+    private var startupWatchdog: DispatchWorkItem?
+
+    init?(portText: String, token: String) {
+        guard let rawPort = UInt16(portText), let port = NWEndpoint.Port(rawValue: rawPort) else {
+            return nil
+        }
+        self.token = token
+        self.connection = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+    }
+
+    func start() {
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, !self.becameReady else { return }
+            self.connection.cancel()
+            exit(1)
+        }
+        startupWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: watchdog)
+
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.becameReady = true
+                self.startupWatchdog?.cancel()
+                self.startupWatchdog = nil
+                self.sendHello()
+                self.startFunctionKeyMonitor()
+                self.receiveNext()
+            case .failed, .cancelled:
+                self.startupWatchdog?.cancel()
+                exit(0)
+            default:
+                break
+            }
+        }
+        connection.start(queue: .main)
+    }
+
+    private func sendHello() {
+        guard var data = try? JSONSerialization.data(
+            withJSONObject: ["type": "hello", "token": token]
+        ) else {
+            exit(1)
+        }
+        data.append(0x0A)
+        connection.send(content: data, completion: .contentProcessed { error in
+            if error != nil { exit(1) }
+        })
+    }
+
+    private func startFunctionKeyMonitor() {
+        let monitor = FunctionKeyMonitor { [weak self] pressed in
+            self?.sendFunctionKeyState(pressed: pressed)
+        }
+        functionKeyMonitorAvailable = monitor.start()
+        functionKeyMonitor = monitor
+    }
+
+    private func sendFunctionKeyState(pressed: Bool) {
+        if pressed {
+            if let target = targetRegistry.captureFrontmost() {
+                targetBundleId = target.bundleId
+                targetContextId = target.id
+            } else {
+                let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                targetBundleId = bundleId.flatMap {
+                    excludedBundleIds.contains($0) ? nil : $0
+                }
+                targetContextId = nil
+            }
+        }
+        let event = BridgeEvent(
+            type: "functionKey",
+            state: pressed ? "down" : "up",
+            targetBundleId: targetBundleId,
+            targetContextId: targetContextId,
+            timestampMs: Date().timeIntervalSince1970 * 1_000
+        )
+        guard let data = encodedLine(event) else { return }
+        connection.send(content: data, completion: .contentProcessed { error in
+            if error != nil { exit(0) }
+        })
+    }
+
+    private func receiveNext() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.receiveBuffer.append(data)
+                self.consumeLines()
+            }
+            if complete || error != nil {
+                self.startupWatchdog?.cancel()
+                self.functionKeyMonitor?.stop()
+                self.connection.cancel()
+                exit(0)
+            }
+            self.receiveNext()
+        }
+    }
+
+    private func consumeLines() {
+        while let newline = receiveBuffer.firstIndex(of: 0x0A) {
+            let line = receiveBuffer.prefix(upTo: newline)
+            receiveBuffer.removeSubrange(...newline)
+            guard !line.isEmpty,
+                  let request = try? JSONDecoder().decode(Request.self, from: Data(line)) else {
+                continue
+            }
+            let response = autoreleasepool { handle(request) }
+            guard let data = encodedLine(response) else { continue }
+            connection.send(content: data, completion: .contentProcessed { error in
+                if error != nil { exit(0) }
+            })
+        }
+    }
+}
+
+private func argumentValue(after flag: String) -> String? {
+    guard let index = CommandLine.arguments.firstIndex(of: flag),
+          CommandLine.arguments.indices.contains(index + 1) else {
+        return nil
+    }
+    return CommandLine.arguments[index + 1]
+}
+
+if let port = argumentValue(after: "--connect-port"),
+   let token = argumentValue(after: "--token") {
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.prohibited)
+    guard let bridge = LoopbackBridge(portText: port, token: token) else { exit(1) }
+    bridge.start()
+    RunLoop.main.run()
+} else {
+    while let line = readLine() {
+        autoreleasepool {
+            guard let data = line.data(using: .utf8),
+                  let request = try? JSONDecoder().decode(Request.self, from: data) else {
+                return
+            }
+            sendToStdout(handle(request))
+        }
+    }
+}

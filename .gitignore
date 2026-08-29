@@ -1,0 +1,14 @@
+.DS_Store
+node_modules/
+dist/
+dist-electron/
+release/
+release-staging-*/
+native/build/
+assets/AppIcon.iconset/
+assets/icon-1024.png
+assets/icon.icns
+coverage/
+*.log
+*.token
+*auth*.json

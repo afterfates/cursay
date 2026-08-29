@@ -1,0 +1,337 @@
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { access } from "node:fs/promises";
+import net, { type AddressInfo, type Server, type Socket } from "node:net";
+import type {
+  AccessibilityState,
+  CommandDefinition,
+  PushToTalkEvent,
+} from "../../shared/contracts.js";
+
+interface HelperResponse {
+  id: string;
+  ok: boolean;
+  trusted?: boolean;
+  version?: string;
+  fnMonitorAvailable?: boolean;
+  error?: string;
+}
+
+interface HelperBridgeEvent {
+  type: "functionKey";
+  state: "down" | "up";
+  targetBundleId?: string | null;
+  targetContextId?: string | null;
+  timestampMs: number;
+}
+
+const TARGET_CONTEXT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function parsePushToTalkBridgeEvent(
+  value: unknown,
+  now = Date.now(),
+): PushToTalkEvent | null {
+  if (!value || typeof value !== "object") return null;
+  const event = value as Partial<HelperBridgeEvent>;
+  if (
+    event.type !== "functionKey" ||
+    (event.state !== "down" && event.state !== "up") ||
+    typeof event.timestampMs !== "number" ||
+    Math.abs(now - event.timestampMs) > 5_000
+  ) {
+    return null;
+  }
+  if (
+    event.targetContextId !== undefined &&
+    event.targetContextId !== null &&
+    (typeof event.targetContextId !== "string" ||
+      !TARGET_CONTEXT_PATTERN.test(event.targetContextId))
+  ) {
+    return null;
+  }
+  return {
+    state: event.state,
+    targetBundleId: typeof event.targetBundleId === "string"
+      ? event.targetBundleId.slice(0, 240)
+      : null,
+    targetContextId: typeof event.targetContextId === "string"
+      ? event.targetContextId.toLowerCase()
+      : null,
+    timestampMs: event.timestampMs,
+  };
+}
+
+interface PendingHelperRequest {
+  resolve(value: HelperResponse): void;
+  reject(error: Error): void;
+  timer: NodeJS.Timeout;
+}
+
+export class ActionBridge extends EventEmitter {
+  private socket: Socket | null = null;
+  private server: Server | null = null;
+  private connectionPromise: Promise<void> | null = null;
+  private responseBuffer = "";
+  private readonly pending = new Map<string, PendingHelperRequest>();
+
+  constructor(private readonly helperAppPath: string) {
+    super();
+  }
+
+  async status(): Promise<{
+    state: AccessibilityState;
+    version: string | null;
+    fnMonitorAvailable: boolean;
+  }> {
+    try {
+      const response = await this.request({ type: "status" });
+      return {
+        state: response.trusted ? "trusted" : "denied",
+        version: response.version ?? null,
+        fnMonitorAvailable: response.fnMonitorAvailable === true,
+      };
+    } catch {
+      return { state: "unavailable", version: null, fnMonitorAvailable: false };
+    }
+  }
+
+  async refreshStatus(): Promise<{
+    state: AccessibilityState;
+    version: string | null;
+    fnMonitorAvailable: boolean;
+  }> {
+    await this.restart();
+    return this.status();
+  }
+
+  async requestAccessibility(): Promise<AccessibilityState> {
+    try {
+      const response = await this.request({ type: "requestAccessibility" });
+      return response.trusted ? "trusted" : "denied";
+    } catch {
+      return "unavailable";
+    }
+  }
+
+  async insertText(
+    text: string,
+    targetBundleIds: string[],
+    targetContextId?: string,
+  ): Promise<void> {
+    if (!text || text.length > 10_000) throw new Error("Text insertion payload is invalid.");
+    const response = await this.request({
+      type: "insertText",
+      text,
+      targetBundleIds,
+      targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok) throw new Error(response.error ?? "Text insertion was blocked.");
+  }
+
+  async execute(
+    command: CommandDefinition,
+    targetBundleIds = command.targetBundleIds,
+    targetContextId?: string,
+  ): Promise<void> {
+    const response = await this.request({
+      type: "hotkey",
+      key: command.action.key,
+      modifiers: command.action.modifiers,
+      targetBundleIds,
+      targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok) throw new Error(response.error ?? "Voice command was blocked.");
+  }
+
+  async releaseTarget(targetContextId: string): Promise<void> {
+    if (!TARGET_CONTEXT_PATTERN.test(targetContextId)) return;
+    const response = await this.request({
+      type: "releaseTarget",
+      targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok) throw new Error(response.error ?? "Captured target release failed.");
+  }
+
+  async dispose(): Promise<void> {
+    await this.restart();
+  }
+
+  private async restart(): Promise<void> {
+    this.connectionPromise = null;
+    const socket = this.socket;
+    const server = this.server;
+    this.socket = null;
+    this.server = null;
+    this.responseBuffer = "";
+    socket?.destroy();
+    server?.close();
+    this.rejectPending("Action helper restarted.");
+    await new Promise((resolve) => setTimeout(resolve, 180));
+  }
+
+  private async ensureConnection(): Promise<void> {
+    if (this.socket?.writable && !this.socket.destroyed) return;
+    if (!this.connectionPromise) {
+      this.connectionPromise = this.launchStandaloneHelper().finally(() => {
+        this.connectionPromise = null;
+      });
+    }
+    await this.connectionPromise;
+  }
+
+  private async launchStandaloneHelper(): Promise<void> {
+    await access(this.helperAppPath);
+    const token = randomBytes(32).toString("hex");
+    const server = net.createServer();
+    this.server = server;
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = () => reject(new Error("Action bridge could not open a loopback listener."));
+      server.once("error", onError);
+      server.listen(0, "127.0.0.1", () => {
+        server.removeListener("error", onError);
+        resolve();
+      });
+    });
+
+    const address = server.address() as AddressInfo | null;
+    if (!address) throw new Error("Action bridge did not receive a loopback port.");
+
+    const connected = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error("Action helper did not connect in time."));
+      }, 6_000);
+
+      server.on("connection", (candidate) => {
+        this.acceptCandidate(candidate, token, () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+      });
+    });
+
+    const launcher = spawn(
+      "/usr/bin/open",
+      [
+        "-n",
+        "-g",
+        "-j",
+        this.helperAppPath,
+        "--args",
+        "--connect-port",
+        String(address.port),
+        "--token",
+        token,
+      ],
+      { stdio: "ignore" },
+    );
+    launcher.unref();
+
+    try {
+      await connected;
+    } finally {
+      server.close();
+      if (this.server === server) this.server = null;
+    }
+  }
+
+  private acceptCandidate(candidate: Socket, token: string, accepted: () => void): void {
+    candidate.setEncoding("utf8");
+    candidate.setNoDelay(true);
+    let handshakeBuffer = "";
+
+    const onHandshake = (chunk: string) => {
+      handshakeBuffer += chunk;
+      const newline = handshakeBuffer.indexOf("\n");
+      if (newline < 0) return;
+      candidate.removeListener("data", onHandshake);
+      const line = handshakeBuffer.slice(0, newline).trim();
+      let hello: { type?: unknown; token?: unknown };
+      try {
+        hello = JSON.parse(line) as typeof hello;
+      } catch {
+        candidate.destroy();
+        return;
+      }
+      if (hello.type !== "hello" || hello.token !== token || this.socket) {
+        candidate.destroy();
+        return;
+      }
+
+      this.socket = candidate;
+      candidate.on("data", (data: string) => this.consumeResponses(data));
+      candidate.once("close", () => this.handleDisconnect(candidate));
+      candidate.once("error", () => this.handleDisconnect(candidate));
+      const remainder = handshakeBuffer.slice(newline + 1);
+      if (remainder) this.consumeResponses(remainder);
+      accepted();
+    };
+
+    candidate.on("data", onHandshake);
+  }
+
+  private async request(payload: Record<string, unknown>): Promise<HelperResponse> {
+    await this.ensureConnection();
+    const socket = this.socket;
+    if (!socket?.writable || socket.destroyed) throw new Error("Action helper is unavailable.");
+    const id = randomUUID();
+    const result = new Promise<HelperResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("Action helper timed out."));
+      }, 5_000);
+      this.pending.set(id, { resolve, reject, timer });
+    });
+    socket.write(`${JSON.stringify({ id, ...payload })}\n`);
+    return result;
+  }
+
+  private consumeResponses(chunk: string): void {
+    this.responseBuffer += chunk;
+    while (true) {
+      const newline = this.responseBuffer.indexOf("\n");
+      if (newline < 0) return;
+      const line = this.responseBuffer.slice(0, newline).trim();
+      this.responseBuffer = this.responseBuffer.slice(newline + 1);
+      if (!line) continue;
+      try {
+        const message = JSON.parse(line) as HelperResponse | HelperBridgeEvent;
+        const event = parsePushToTalkBridgeEvent(message);
+        if (event) {
+          this.emit("push-to-talk", event);
+          continue;
+        }
+        if (!("id" in message) || typeof message.id !== "string" || !("ok" in message)) {
+          continue;
+        }
+        const response = message as HelperResponse;
+        const pending = this.pending.get(response.id);
+        if (!pending) continue;
+        clearTimeout(pending.timer);
+        this.pending.delete(response.id);
+        pending.resolve(response);
+      } catch {
+        // Ignore malformed helper output without echoing it to logs.
+      }
+    }
+  }
+
+  private handleDisconnect(socket: Socket): void {
+    if (this.socket !== socket) return;
+    this.socket = null;
+    this.responseBuffer = "";
+    this.rejectPending("Action helper disconnected.");
+  }
+
+  private rejectPending(message: string): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(message));
+    }
+    this.pending.clear();
+  }
+}
