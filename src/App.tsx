@@ -175,7 +175,11 @@ function LiveView({
         <article className="hero-ticket">
           <div className="ticket-index">
             <span>LIVE INPUT / 001</span>
-            <span>{snapshot.fnMonitorAvailable ? `CAPTURE ${capture.phase.toUpperCase()} · TAP FN / HOLD` : phase.kicker}</span>
+            <span>{snapshot.postProcessing
+              ? "CONTEXT CORRECTION · LUNA MAX"
+              : snapshot.fnMonitorAvailable
+                ? `CAPTURE ${capture.phase.toUpperCase()} · TAP FN / HOLD`
+                : phase.kicker}</span>
           </div>
           <div className="hero-copy" aria-live="polite">
             {phase.lines.map((line) => <span key={line}>{line}</span>)}

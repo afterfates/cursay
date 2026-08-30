@@ -48,9 +48,10 @@ const OVERLAY_HTML = `<!doctype html>
 *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}
 body{display:grid;place-items:center}.pill{display:flex;align-items:center;justify-content:center;width:92px;height:34px;border:1px solid rgba(255,255,255,.32);border-radius:17px;background:rgba(0,0,0,.90);box-shadow:0 8px 24px rgba(0,0,0,.28);backdrop-filter:blur(18px);transform:translateZ(0)}
 .wave{display:flex;width:38px;height:18px;align-items:center;justify-content:flex-start;gap:2px}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:999px;background:rgba(255,255,255,.82);opacity:.58;transition:height 50ms linear,opacity 80ms linear,background-color 160ms ease}
+.status{display:none;color:#f2d18b;font:700 8px/1 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:.08em}.processing .wave{display:none}.processing .status{display:block}
 .continuous .bar{background:#8fc7ff}.processing .bar{height:4px!important;background:#f2d18b;animation:process .75s ease-in-out infinite}.processing .bar:nth-child(2n){animation-delay:.12s}.processing .bar:nth-child(3n){animation-delay:.24s}.done .bar{height:4px!important;background:#9de2b0;animation:none}.error .bar{height:4px!important;background:#ff8f86;animation:none}
 @keyframes process{0%,100%{opacity:.3;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
-</style></head><body><div id="pill" class="pill listening" role="status" aria-label="listening"><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div></div>
+</style></head><body><div id="pill" class="pill listening" role="status" aria-label="listening"><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><span class="status">CORRECTING</span></div>
 <script>(function(){var pill=document.getElementById('pill');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='listening';var noiseFloor=.015;function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.58'})}window.setOverlayState=function(value){var previous=mode;mode=value.mode;pill.className='pill '+mode;pill.setAttribute('aria-label',mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=mode==='listening'||mode==='continuous';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if(mode!=='listening'&&mode!=='continuous')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(16*sample))+'px';bar.style.opacity=String(.58+.42*sample)})};reset()})();</script></body></html>`;
 
 function getHelperAppPath(): string {
@@ -79,7 +80,17 @@ function broadcast(snapshot: VoiceSnapshot): void {
   if (snapshot.phase === "error") {
     captureCoordinator.fail(snapshot.error ?? "Voice capture failed.");
   }
-  updateTray(snapshot, captureCoordinator.getState());
+  const capture = captureCoordinator.getState();
+  if (
+    snapshot.postProcessing &&
+    (capture.phase === "starting" || capture.phase === "active")
+  ) {
+    clearOverlayHideTimer();
+    renderPushToTalkOverlay({ mode: "processing" }, capture);
+  } else {
+    updateCaptureOverlay(capture);
+  }
+  updateTray(snapshot, capture);
 }
 
 function createPushToTalkOverlay(): void {

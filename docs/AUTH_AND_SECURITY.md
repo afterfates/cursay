@@ -2,21 +2,20 @@
 
 ## Token broker
 
-The voice service must not parse or copy `~/.codex/auth.json` directly. Instead it launches the bundled or configured `codex app-server` over stdio and asks that process for current authentication state.
-
-OpenAI documents app-server as the JSON-RPC interface for embedding Codex authentication and streamed events in a product: <https://developers.openai.com/codex/app-server>. The dictation token method below is a version-sensitive local desktop method and remains isolated in `CodexAuthBroker`.
+The voice service reuses the user's existing Codex ChatGPT login without launching Codex, app-server, or an agent harness. `CodexAuthBroker` is the only component that reads `~/.codex/auth.json`; it extracts the access token and account ID into a memory-only lease.
 
 Lifecycle:
 
-1. Spawn `codex app-server --listen stdio://`.
-2. Send `initialize` with an explicit client name/version.
-3. Request `getAuthStatus` with `includeToken: true` and `refreshToken: false`.
-4. Hold the access token in one in-memory broker object.
-5. Refresh five minutes before JWT expiry, or once after an initial Chromium handshake failure, through `getAuthStatus` with `refreshToken: true`.
-6. Replace the old token atomically and retry the transcription socket once.
-7. Zero references and terminate the child process on shutdown.
+1. Read the existing access token, refresh token, and account ID from `~/.codex/auth.json`.
+2. Hold the access token and account ID in one in-memory broker object.
+3. Refresh five minutes before JWT expiry, or once after an initial HTTP/WebSocket 401, by posting the refresh token to `https://auth.openai.com/oauth/token` with the same public OAuth client ID used by Codex.
+4. Persist only the rotated token fields and `last_refresh` back to the same auth document with mode `0600`.
+5. Replace the memory lease and retry the rejected request once.
+6. Drop the memory lease on shutdown.
 
 Only `CodexAuthBroker` and the sandboxed preload's `RendererDictationTransport` may handle the raw token. One restricted main-renderer IPC response carries the WebSocket protocol tuple into the preload's isolated world because Chromium must construct the socket. The page world, `window.voiceControl`, snapshots, settings, diagnostics, and logs never receive it. Packaged builds disable renderer DevTools and block navigation/new windows.
+
+Transcript post-edit sends one stateless HTTP request directly to `https://chatgpt.com/backend-api/codex/responses`. It sets `store: false`, sends no thread/session/previous-response identifier, and reads the structured result from the SSE response. The only app field consumed is `correctedText`; the schema is non-strict so unrelated model fields are allowed and ignored.
 
 ## Logging rules
 

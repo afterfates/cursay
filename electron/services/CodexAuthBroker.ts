@@ -1,31 +1,124 @@
 import { EventEmitter } from "node:events";
-import { access } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { AuthState } from "../../shared/contracts.js";
-
-interface PendingRequest {
-  resolve(value: unknown): void;
-  reject(error: Error): void;
-  timer: NodeJS.Timeout;
-}
 
 interface TokenLease {
   token: string;
+  accountId: string | null;
   expiresAt: number | null;
 }
 
-const TOKEN_KEYS = new Set(["token", "accessToken", "authToken", "access_token"]);
+interface CodexAuthDocument {
+  tokens?: {
+    access_token?: unknown;
+    account_id?: unknown;
+    id_token?: unknown;
+    refresh_token?: unknown;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
 
-function findToken(value: unknown): string | null {
-  if (!value || typeof value !== "object") return null;
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (TOKEN_KEYS.has(key) && typeof item === "string" && item.length > 80) return item;
-    const nested = findToken(item);
-    if (nested) return nested;
+interface LoadedCodexAuth {
+  document: CodexAuthDocument;
+  path: string;
+  lease: TokenLease;
+  refreshToken: string | null;
+}
+
+const CHATGPT_CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+const CHATGPT_ACCOUNT_ID_CLAIM = "https://api.openai.com/auth.chatgpt_account_id";
+const CHATGPT_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
+const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+const POST_EDIT_MODEL = "gpt-5.6-luna";
+const POST_EDIT_SYSTEM_PROMPT = `You are a conservative multilingual ASR post-editor.
+
+Correct only likely speech-transcription errors using the full text as context.
+Preserve the user's meaning, wording, tone, level of detail, language, script, and intentional code-switching.
+When a likely phonetic mistranscription refers to a product or technical term already written elsewhere in the text, reuse that exact existing spelling.
+Do not translate, summarize, paraphrase, formalize, shorten, reorganize, or add content.
+If a word is uncertain, leave it unchanged.
+Return the corrected full text through the provided output schema.
+
+<examples>
+  <example>Typeless를 쓰는데 타임리스 입력이 멈췄어 -> Typeless를 쓰는데 Typeless 입력이 멈췄어</example>
+  <example>이건 React state랑 AX range 문제야 -> 이건 React state랑 AX range 문제야</example>
+  <example>今天 Luna Max로 테스트할게 -> 今天 Luna Max로 테스트할게</example>
+</examples>`;
+
+export const POST_EDIT_OUTPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    correctedText: { type: "string" },
+  },
+  required: ["correctedText"],
+} as const;
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function parsePostEditResponse(value: string): string {
+  const parsed = JSON.parse(value) as { correctedText?: unknown };
+  if (typeof parsed.correctedText !== "string") {
+    throw new Error("Codex post-edit response did not include correctedText.");
   }
-  return null;
+  return parsed.correctedText;
+}
+
+export function buildPostEditRequest(text: string): Record<string, unknown> {
+  return {
+    model: POST_EDIT_MODEL,
+    instructions: POST_EDIT_SYSTEM_PROMPT,
+    input: [{
+      type: "message",
+      role: "user",
+      content: [{
+        type: "input_text",
+        text: `<transcript>${escapeXml(text)}</transcript>`,
+      }],
+    }],
+    tools: [],
+    tool_choice: "auto",
+    parallel_tool_calls: false,
+    reasoning: { effort: "max" },
+    store: false,
+    stream: true,
+    include: [],
+    text: {
+      format: {
+        type: "json_schema",
+        name: "post_edit",
+        strict: false,
+        schema: POST_EDIT_OUTPUT_SCHEMA,
+      },
+    },
+  };
+}
+
+export function parsePostEditSse(value: string): string {
+  let output = "";
+  for (const line of value.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let event: { type?: unknown; delta?: unknown };
+    try {
+      event = JSON.parse(data) as typeof event;
+    } catch {
+      continue;
+    }
+    if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
+      output += event.delta;
+    }
+  }
+  if (!output) throw new Error("Direct Responses post-edit returned no output text.");
+  return parsePostEditResponse(output);
 }
 
 function jwtExpiry(token: string): number | null {
@@ -42,25 +135,103 @@ function jwtExpiry(token: string): number | null {
   }
 }
 
-async function firstExecutable(candidates: string[]): Promise<string> {
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return candidate;
-    } catch {
-      // Try the next known local location.
-    }
+function jwtAccountId(token: string): string | null {
+  try {
+    const encoded = token.split(".")[1];
+    if (!encoded) return null;
+    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as {
+      [CHATGPT_ACCOUNT_ID_CLAIM]?: unknown;
+    };
+    return typeof payload[CHATGPT_ACCOUNT_ID_CLAIM] === "string"
+      ? payload[CHATGPT_ACCOUNT_ID_CLAIM]
+      : null;
+  } catch {
+    return null;
   }
-  throw new Error("Codex CLI was not found. Install Codex or set CODEX_CLI_PATH.");
+}
+
+async function readCodexAuthFile(): Promise<LoadedCodexAuth | null> {
+  try {
+    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+    const authPath = path.join(codexHome, "auth.json");
+    const parsed = JSON.parse(await readFile(authPath, "utf8")) as CodexAuthDocument;
+    const token = parsed.tokens?.access_token;
+    if (typeof token !== "string" || token.length < 80) return null;
+    const explicitAccountId = parsed.tokens?.account_id;
+    return {
+      document: parsed,
+      path: authPath,
+      lease: {
+        token,
+        accountId: typeof explicitAccountId === "string"
+          ? explicitAccountId
+          : jwtAccountId(token),
+        expiresAt: jwtExpiry(token),
+      },
+      refreshToken: typeof parsed.tokens?.refresh_token === "string"
+        ? parsed.tokens.refresh_token
+        : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function refreshCodexAuth(auth: LoadedCodexAuth): Promise<TokenLease> {
+  if (!auth.refreshToken) {
+    throw new Error("Codex ChatGPT refresh token is unavailable. Sign in to Codex again.");
+  }
+
+  const response = await fetch(CHATGPT_OAUTH_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_id: CODEX_OAUTH_CLIENT_ID,
+      grant_type: "refresh_token",
+      refresh_token: auth.refreshToken,
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Codex ChatGPT token refresh failed with HTTP ${response.status}.`);
+  }
+
+  const refreshed = await response.json() as {
+    access_token?: unknown;
+    id_token?: unknown;
+    refresh_token?: unknown;
+  };
+  const token = typeof refreshed.access_token === "string"
+    ? refreshed.access_token
+    : auth.lease.token;
+  const tokens = auth.document.tokens ?? {};
+  auth.document.tokens = {
+    ...tokens,
+    access_token: token,
+    id_token: typeof refreshed.id_token === "string" ? refreshed.id_token : tokens.id_token,
+    refresh_token: typeof refreshed.refresh_token === "string"
+      ? refreshed.refresh_token
+      : tokens.refresh_token,
+    account_id: typeof tokens.account_id === "string"
+      ? tokens.account_id
+      : jwtAccountId(token),
+  };
+  auth.document.last_refresh = new Date().toISOString();
+  await writeFile(auth.path, `${JSON.stringify(auth.document, null, 2)}\n`, { mode: 0o600 });
+  await chmod(auth.path, 0o600);
+
+  return {
+    token,
+    accountId: typeof auth.document.tokens.account_id === "string"
+      ? auth.document.tokens.account_id
+      : jwtAccountId(token),
+    expiresAt: jwtExpiry(token),
+  };
 }
 
 export class CodexAuthBroker extends EventEmitter {
-  private child: ChildProcessWithoutNullStreams | null = null;
-  private startPromise: Promise<void> | null = null;
-  private nextId = 1;
-  private stdoutBuffer = "";
-  private readonly pending = new Map<number, PendingRequest>();
   private lease: TokenLease | null = null;
+  private refreshPromise: Promise<TokenLease> | null = null;
   private state: AuthState = "idle";
 
   getState(): AuthState {
@@ -79,21 +250,37 @@ export class CodexAuthBroker extends EventEmitter {
 
     this.setState("connecting");
     try {
-      await this.ensureServer();
-      const result = await this.sendRequest("getAuthStatus", {
-        includeToken: true,
-        refreshToken: forceRefresh,
-      });
-      const token = findToken(result);
-      if (!token) throw new Error("Codex is not signed in with a usable ChatGPT session.");
-      this.lease = { token, expiresAt: jwtExpiry(token) };
+      const auth = await readCodexAuthFile();
+      if (!auth) {
+        throw new Error("Codex is not signed in with a usable ChatGPT session.");
+      }
+      this.lease = !forceRefresh && (
+        auth.lease.expiresAt === null || auth.lease.expiresAt - now > 5 * 60_000
+      )
+        ? auth.lease
+        : await this.refreshAuth(auth);
       this.setState("ready");
-      return token;
+      return this.lease.token;
     } catch (error) {
       this.lease = null;
       this.setState("error");
       throw error instanceof Error ? error : new Error("Codex authentication failed.");
     }
+  }
+
+  async postEdit(text: string): Promise<string> {
+    if (!text) return text;
+    let response = await this.sendDirectPostEdit(text, false);
+    if (response.status === 401) {
+      await response.body?.cancel();
+      this.invalidate();
+      response = await this.sendDirectPostEdit(text, true);
+    }
+    const body = await response.text();
+    if (!response.ok) {
+      throw new Error(`Direct Responses post-edit failed with HTTP ${response.status}.`);
+    }
+    return parsePostEditSse(body);
   }
 
   invalidate(): void {
@@ -103,14 +290,7 @@ export class CodexAuthBroker extends EventEmitter {
 
   async dispose(): Promise<void> {
     this.lease = null;
-    for (const request of this.pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(new Error("Codex app-server stopped."));
-    }
-    this.pending.clear();
-    this.child?.kill("SIGTERM");
-    this.child = null;
-    this.startPromise = null;
+    this.refreshPromise = null;
     this.setState("idle");
   }
 
@@ -120,115 +300,29 @@ export class CodexAuthBroker extends EventEmitter {
     this.emit("state", state);
   }
 
-  private async ensureServer(): Promise<void> {
-    if (this.startPromise) {
-      await this.startPromise;
-      return;
-    }
-    if (this.child) return;
-    if (!this.startPromise) {
-      this.startPromise = this.startServer().finally(() => {
-        this.startPromise = null;
+  private async sendDirectPostEdit(text: string, forceRefresh: boolean): Promise<Response> {
+    const token = await this.getToken(forceRefresh);
+    const accountId = this.lease?.accountId ?? jwtAccountId(token);
+    if (!accountId) throw new Error("Codex ChatGPT account ID is unavailable.");
+    return fetch(CHATGPT_CODEX_RESPONSES_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "ChatGPT-Account-ID": accountId,
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(buildPostEditRequest(text)),
+      signal: AbortSignal.timeout(75_000),
+    });
+  }
+
+  private async refreshAuth(auth: LoadedCodexAuth): Promise<TokenLease> {
+    if (!this.refreshPromise) {
+      this.refreshPromise = refreshCodexAuth(auth).finally(() => {
+        this.refreshPromise = null;
       });
     }
-    await this.startPromise;
-  }
-
-  private async startServer(): Promise<void> {
-    const executable = await firstExecutable(
-      [
-        process.env.CODEX_CLI_PATH,
-        "/Applications/ChatGPT.app/Contents/Resources/codex",
-        path.join(os.homedir(), ".local", "bin", "codex"),
-        "/opt/homebrew/bin/codex",
-        "/usr/local/bin/codex",
-      ].filter((item): item is string => Boolean(item)),
-    );
-
-    const child = spawn(executable, ["app-server", "--listen", "stdio://"], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, NO_COLOR: "1" },
-    });
-    this.child = child;
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => this.consumeStdout(chunk));
-    child.stderr.resume();
-    child.once("error", () => this.handleExit("Codex app-server could not start."));
-    child.once("exit", () => this.handleExit("Codex app-server exited."));
-
-    await this.sendRequest(
-      "initialize",
-      {
-        clientInfo: {
-          name: "codex-voice-control",
-          title: "Codex Voice Control",
-          version: "0.1.0",
-        },
-        capabilities: { experimentalApi: true },
-      },
-      10_000,
-      false,
-    );
-    this.write({ method: "initialized", params: {} });
-  }
-
-  private async sendRequest(
-    method: string,
-    params: Record<string, unknown>,
-    timeoutMs = 10_000,
-    ensure = true,
-  ): Promise<unknown> {
-    if (ensure) await this.ensureServer();
-    if (!this.child?.stdin.writable) throw new Error("Codex app-server is unavailable.");
-
-    const id = this.nextId++;
-    const promise = new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Codex app-server request timed out: ${method}`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-    });
-    this.write({ id, method, params });
-    return promise;
-  }
-
-  private write(message: Record<string, unknown>): void {
-    this.child?.stdin.write(`${JSON.stringify(message)}\n`);
-  }
-
-  private consumeStdout(chunk: string): void {
-    this.stdoutBuffer += chunk;
-    while (true) {
-      const newline = this.stdoutBuffer.indexOf("\n");
-      if (newline < 0) return;
-      const line = this.stdoutBuffer.slice(0, newline).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
-      if (!line) continue;
-      let message: { id?: unknown; result?: unknown; error?: unknown };
-      try {
-        message = JSON.parse(line) as typeof message;
-      } catch {
-        continue;
-      }
-      if (typeof message.id !== "number") continue;
-      const request = this.pending.get(message.id);
-      if (!request) continue;
-      clearTimeout(request.timer);
-      this.pending.delete(message.id);
-      if (message.error) request.reject(new Error("Codex app-server rejected the request."));
-      else request.resolve(message.result);
-    }
-  }
-
-  private handleExit(message: string): void {
-    this.child = null;
-    this.lease = null;
-    for (const request of this.pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(new Error(message));
-    }
-    this.pending.clear();
-    this.setState("error");
+    return this.refreshPromise;
   }
 }

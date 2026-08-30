@@ -142,6 +142,7 @@ export interface VoiceSnapshot {
   error: string | null;
   helperVersion: string | null;
   fnMonitorAvailable: boolean;
+  postProcessing: boolean;
 }
 
 export type RendererEvent =
@@ -258,5 +259,6 @@ export function createInitialSnapshot(settings: AppSettings = DEFAULT_SETTINGS):
     error: null,
     helperVersion: null,
     fnMonitorAvailable: false,
+    postProcessing: false,
   };
 }

@@ -37,8 +37,16 @@ class FakeSettingsStore {
 }
 
 class FakeAuthBroker extends EventEmitter {
+  readonly postEdited: string[] = [];
+  correctedText: string | null = null;
+
   async getToken(): Promise<string> {
     return "test-token";
+  }
+
+  async postEdit(text: string): Promise<string> {
+    this.postEdited.push(text);
+    return this.correctedText ?? text;
   }
 
   async dispose(): Promise<void> {}
@@ -46,10 +54,12 @@ class FakeAuthBroker extends EventEmitter {
 
 class FakeActionBridge extends EventEmitter {
   readonly inserted: string[] = [];
+  readonly replaced: string[] = [];
   readonly executed: string[] = [];
   readonly targetContexts: Array<string | undefined> = [];
   helperState: "trusted" | "denied" = "trusted";
   fnMonitorAvailable = true;
+  readValue = "";
 
   async status() {
     return {
@@ -77,12 +87,22 @@ class FakeActionBridge extends EventEmitter {
     this.targetContexts.push(targetContextId);
   }
 
+  async readText(): Promise<string> {
+    return this.readValue;
+  }
+
+  async replaceText(text: string): Promise<void> {
+    this.replaced.push(text);
+    this.readValue = text;
+  }
+
   async dispose(): Promise<void> {}
 }
 
 async function createController(): Promise<{
   controller: VoiceController;
   actions: FakeActionBridge;
+  auth: FakeAuthBroker;
 }> {
   const settings = new FakeSettingsStore();
   const auth = new FakeAuthBroker();
@@ -100,10 +120,29 @@ async function createController(): Promise<{
     targetContextId: "123e4567-e89b-42d3-a456-426614174000",
   });
   await controller.markDictationStarted();
-  return { controller, actions };
+  return { controller, actions, auth };
 }
 
 describe("VoiceController segment commands", () => {
+  it("post-edits the captured field before pressing Return", async () => {
+    const { controller, actions, auth } = await createController();
+    actions.readValue = "Typeless를 쓰는데 타임리스 입력이 멈췄어";
+    auth.correctedText = "Typeless를 쓰는데 Typeless 입력이 멈췄어";
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-post-edit",
+      revision: 1,
+      text: "엔터",
+    });
+
+    expect(auth.postEdited).toEqual(["Typeless를 쓰는데 타임리스 입력이 멈췄어"]);
+    expect(actions.replaced).toEqual(["Typeless를 쓰는데 Typeless 입력이 멈췄어"]);
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(controller.getSnapshot().postProcessing).toBe(false);
+  });
+
   it("fires an exact stable segment without waiting for the final event", async () => {
     const { controller, actions } = await createController();
 
