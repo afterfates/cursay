@@ -539,14 +539,47 @@ export class VoiceController extends EventEmitter {
 
   private async runCommand(command: CommandDefinition): Promise<CommandLogEntry["status"]> {
     let status: CommandLogEntry["status"] = "executed";
+    const targets = this.sessionTargetBundleIds ?? command.targetBundleIds;
+    const targetContextId = this.sessionTargetContextId ?? undefined;
+    const shouldPostEdit = command.action.key === "return" && Boolean(targetContextId);
+
+    if (shouldPostEdit) {
+      this.snapshot.postProcessing = true;
+      this.publish();
+      try {
+        const originalText = await this.actionBridge.readText(
+          targets,
+          targetContextId!,
+        );
+        if (originalText) {
+          const correctedText = await this.authBroker.postEdit(originalText);
+          if (correctedText !== originalText) {
+            await this.actionBridge.replaceText(
+              correctedText,
+              targets,
+              targetContextId!,
+            );
+          }
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "Post-edit failed.";
+        this.snapshot.error = `${detail} Original text was sent.`;
+      }
+    }
+
     try {
       await this.actionBridge.execute(
         command,
-        this.sessionTargetBundleIds ?? command.targetBundleIds,
-        this.sessionTargetContextId ?? undefined,
+        targets,
+        targetContextId,
       );
     } catch {
       status = "blocked";
+    } finally {
+      if (shouldPostEdit) {
+        this.snapshot.postProcessing = false;
+        this.publish();
+      }
     }
     this.snapshot.commandLog.unshift({
       id: randomUUID(),

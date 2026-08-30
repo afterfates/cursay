@@ -3,7 +3,7 @@ import Cocoa
 import Foundation
 import Network
 
-private let helperVersion = "0.5.5"
+private let helperVersion = "0.5.6"
 private let maximumRequestAgeMs: Double = 5_000
 private var functionKeyMonitorAvailable = false
 private let excludedBundleIds = Set([
@@ -29,6 +29,25 @@ private struct Response: Encodable {
     let version: String?
     let fnMonitorAvailable: Bool?
     let error: String?
+    let text: String?
+
+    init(
+        id: String,
+        ok: Bool,
+        trusted: Bool? = nil,
+        version: String? = nil,
+        fnMonitorAvailable: Bool? = nil,
+        error: String? = nil,
+        text: String? = nil
+    ) {
+        self.id = id
+        self.ok = ok
+        self.trusted = trusted
+        self.version = version
+        self.fnMonitorAvailable = fnMonitorAvailable
+        self.error = error
+        self.text = text
+    }
 }
 
 private enum TargetBindingState: String, Encodable {
@@ -221,6 +240,33 @@ private func replaceSelectedTextUsingAccessibility(
     guard accepted else { return false }
     guard let previousValue else { return true }
     return waitForTextValueChange(from: previousValue, element: element)
+}
+
+private func replaceAllTextUsingAccessibility(
+    _ text: String,
+    element: AXUIElement
+) -> Bool {
+    guard let current = editableTextValue(element),
+          attributeIsSettable(element, kAXSelectedTextRangeAttribute as CFString),
+          attributeIsSettable(element, kAXSelectedTextAttribute as CFString) else {
+        return false
+    }
+    var range = CFRange(location: 0, length: (current as NSString).length)
+    guard let rangeValue = AXValueCreate(.cfRange, &range),
+          AXUIElementSetAttributeValue(
+            element,
+            kAXSelectedTextRangeAttribute as CFString,
+            rangeValue
+          ) == .success else {
+        return false
+    }
+    usleep(5_000)
+    let accepted = AXUIElementSetAttributeValue(
+        element,
+        kAXSelectedTextAttribute as CFString,
+        text as CFString
+    ) == .success
+    return accepted && waitForTextValueChange(from: current, element: element)
 }
 
 private func postUnicodeEvent(
@@ -911,6 +957,54 @@ private func handle(_ request: Request) -> Response {
         guard focusedEditableElement() != nil, postUnicode(text) else {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Text insertion failed.")
         }
+        return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+    case "readText":
+        guard trusted(prompt: false) else {
+            return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
+        }
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        let resolved = targetRegistry.resolve(
+            contextId: request.targetContextId,
+            allowedBundleIds: request.targetBundleIds
+        )
+        if let error = resolved.error {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard let element = resolved.element,
+              let text = editableTextValue(element) else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Target text could not be read.")
+        }
+        return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil, text: text)
+    case "replaceText":
+        guard trusted(prompt: false) else {
+            return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
+        }
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard let text = request.text, text.count <= 10_000 else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Text replacement payload is invalid.")
+        }
+        let resolved = targetRegistry.resolve(
+            contextId: request.targetContextId,
+            allowedBundleIds: request.targetBundleIds
+        )
+        if let error = resolved.error {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard let target = resolved.target,
+              let element = resolved.element else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Target text could not be replaced.")
+        }
+        if dispatchPid(for: target) != nil {
+            _ = focusForBackgroundEditing(element)
+        }
+        guard replaceAllTextUsingAccessibility(text, element: element) else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Target text could not be replaced.")
+        }
+        target.didInsertText(into: element)
         return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
     case "hotkey":
         guard trusted(prompt: false) else {

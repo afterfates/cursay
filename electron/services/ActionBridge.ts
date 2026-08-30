@@ -18,6 +18,7 @@ interface HelperResponse {
   trusted?: boolean;
   version?: string;
   fnMonitorAvailable?: boolean;
+  text?: string;
   error?: string;
 }
 
@@ -203,6 +204,38 @@ export class ActionBridge extends EventEmitter {
       timestampMs: Date.now(),
     });
     if (!response.ok) throw new Error(response.error ?? "Text insertion was blocked.");
+  }
+
+  async readText(
+    targetBundleIds: string[],
+    targetContextId: string,
+  ): Promise<string> {
+    const response = await this.request({
+      type: "readText",
+      targetBundleIds,
+      targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok || typeof response.text !== "string") {
+      throw new Error(response.error ?? "Target text could not be read.");
+    }
+    return response.text;
+  }
+
+  async replaceText(
+    text: string,
+    targetBundleIds: string[],
+    targetContextId: string,
+  ): Promise<void> {
+    if (text.length > 10_000) throw new Error("Text replacement payload is invalid.");
+    const response = await this.request({
+      type: "replaceText",
+      text,
+      targetBundleIds,
+      targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok) throw new Error(response.error ?? "Target text could not be replaced.");
   }
 
   async execute(

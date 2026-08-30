@@ -15,7 +15,7 @@ Observed application:
   - `webview/assets/app-initial-CSDKmHwP.js`
   - `webview/assets/global-dictation-page-9Aad6Xlg.js`
 
-The generated app-server protocol schema is stored under `research/app-server-schema/`. It was generated locally with the bundled Codex binary and contains no credentials.
+For historical protocol research only, the generated app-server schema is stored under `research/app-server-schema/`. The custom service does not use it.
 
 ## Endpoint map
 
@@ -31,7 +31,7 @@ The desktop renderer first calls a private renderer-to-main bridge:
 POST /codex/dictation-stream-connect-info
 ```
 
-That bridge is not an internet endpoint. The Electron main process obtains the current ChatGPT token from its Codex app-server connection and returns this connection object to the renderer:
+That bridge is not an internet endpoint. The installed Codex desktop application's main process obtains its token from its own app-server connection and returns this connection object to its renderer. This describes the inspected upstream app, not the custom service:
 
 ```json
 {
@@ -183,35 +183,14 @@ The production assembler must key state by `utterance_id`, ignore out-of-order r
 
 ## Authentication flow confirmed locally
 
-The bundled Codex binary can be started as:
-
-```text
-codex app-server --listen stdio://
-```
-
-After `initialize`, the legacy local method below returns current auth status to the local client:
-
-```json
-{
-  "id": 2,
-  "method": "getAuthStatus",
-  "params": {
-    "includeToken": true,
-    "refreshToken": false
-  }
-}
-```
-
-A local redacted probe confirmed:
+The service reads the existing Codex auth document directly; it does not launch `codex`, app-server, or a Codex thread. A local redacted probe confirmed:
 
 - Authentication method is `chatgpt`.
 - A token is returned.
 - Its claims contain an account identifier.
 - An expiration time is present.
 
-Only these booleans and the expiration timestamp were printed. The token and account identifier were neither printed nor stored.
-
-The custom service should keep the token only in memory, refresh through app-server shortly before expiry or after a 401, and discard it when the process exits.
+Only these booleans and the expiration timestamp were printed. The token and account identifier were not printed. The service keeps the active token in memory, refreshes directly through the ChatGPT OAuth token endpoint shortly before expiry or after a 401, persists rotated token fields with mode `0600`, and discards its lease when the process exits.
 
 ## Version sensitivity
 

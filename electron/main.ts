@@ -55,6 +55,7 @@ body{display:grid;place-items:center}.pill{display:flex;align-items:center;justi
 .target-rebinding .target{animation:targetPulse .7s ease-in-out infinite}.target-invalid{width:154px;border-color:rgba(255,118,105,.58);background:rgba(24,6,5,.94)}
 .status{max-width:0;overflow:hidden;white-space:nowrap;opacity:0;color:#ffaaa1;font:600 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:-.01em;transition:max-width 210ms cubic-bezier(.2,.82,.2,1),opacity 130ms ease,margin-left 210ms ease}.target-invalid .status{max-width:78px;opacity:1;margin-left:8px}.target-invalid .wave{width:0;opacity:0;overflow:hidden}
 .wave{display:flex;width:38px;height:18px;flex:0 0 auto;align-items:center;justify-content:flex-start;gap:2px;opacity:1;transition:width 210ms cubic-bezier(.2,.82,.2,1),opacity 130ms ease}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:999px;background:rgba(255,255,255,.82);opacity:.58;transition:height 50ms linear,opacity 80ms linear,background-color 160ms ease}
+.correcting{width:164px;border-color:rgba(242,209,139,.54);background:rgba(20,16,7,.94)}.correcting .wave{width:0;opacity:0;overflow:hidden}.correcting .status{max-width:82px;opacity:1;margin-left:8px;color:#f2d18b;font-size:8px;font-weight:700;letter-spacing:.08em}
 .continuous .bar{background:#8fc7ff}.processing .bar{height:4px!important;background:#f2d18b;animation:process .75s ease-in-out infinite}.processing .bar:nth-child(2n){animation-delay:.12s}.processing .bar:nth-child(3n){animation-delay:.24s}.done .bar{height:4px!important;background:#9de2b0;animation:none}.error .bar{height:4px!important;background:#ff8f86;animation:none}
 @keyframes process{0%,100%{opacity:.3;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
 @keyframes targetPulse{0%,100%{opacity:.58;transform:scale(.88)}50%{opacity:1;transform:scale(1)}}
@@ -87,7 +88,24 @@ function broadcast(snapshot: VoiceSnapshot): void {
   if (snapshot.phase === "error") {
     captureCoordinator.fail(snapshot.error ?? "Voice capture failed.");
   }
-  updateTray(snapshot, captureCoordinator.getState());
+  const capture = captureCoordinator.getState();
+  if (
+    snapshot.postProcessing &&
+    (capture.phase === "starting" || capture.phase === "active") &&
+    capture.targetBinding !== "invalid"
+  ) {
+    clearOverlayHideTimer();
+    renderPushToTalkOverlay({
+      mode: "correcting",
+      binding: capture.targetBinding,
+      displayName: capture.targetDisplayName,
+      iconDataUrl: capture.targetIconDataUrl,
+      statusText: "CORRECTING",
+    }, capture);
+  } else {
+    updateCaptureOverlay(capture);
+  }
+  updateTray(snapshot, capture);
 }
 
 function createPushToTalkOverlay(): void {
@@ -130,7 +148,7 @@ function positionPushToTalkOverlay(): void {
 }
 
 function renderPushToTalkOverlay(value: {
-  mode: "listening" | "continuous" | "processing" | "done" | "error";
+  mode: "listening" | "continuous" | "correcting" | "processing" | "done" | "error";
   binding: CaptureState["targetBinding"];
   displayName: string | null;
   iconDataUrl: string | null;

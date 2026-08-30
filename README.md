@@ -11,9 +11,10 @@ A standalone macOS dictation app for Codex-backed live transcription, exact spok
 - A non-activating, click-through waveform capsule at the top of the active display. Its foreground pill remains 92×34 px and its ten bars are driven by the live microphone RMS envelope at roughly 20 fps (2–18 px with adaptive noise-floor suppression), not a looping CSS animation. When the captured app moves to the background, the pill expands and reveals its cached macOS app icon. Rebinding pulses the icon; a lost target replaces the waveform with `연결 끊김`, stops capture, and never silently retargets another app.
 - Explicit-start microphone capture through an AudioWorklet; audio is never routed to an output.
 - PCM16 streaming through Electron's Chromium WebSocket stack with server VAD and live `segment` transcript routing. While a session is active, every PCM frame—including silence and ambient sound—is sent; server VAD marks utterance boundaries but does not pause client upload. No long-form audio file is accumulated locally. Stable segments are inserted as they arrive; the final event closes and deduplicates the utterance. The isolated preload owns the socket; the UI page never receives the auth protocol.
-- Memory-only Codex token broker through the bundled `codex app-server`.
+- A local Codex auth broker reads the existing `~/.codex/auth.json` session, keeps the active access token in memory, and refreshes only the OAuth token fields when required. Credentials are never copied into this app's settings or logs.
 - The PID at `fn`-down is frozen as a capability-scoped session target. While that process is frontmost, an AX observer and a dispatch-time lookup follow the user's currently focused editable element. When the process deactivates, its last valid editor is pinned; after an app switch, text and allowlisted hotkeys continue only to that PID and pinned editor. The helper never rewrites the editor's full `AXValue` and never falls through to a different frontmost app.
 - Exact stable-segment/final command matching. A configured command such as `엔터` sends Return as soon as that undelivered segment becomes exact, consumes only the command text, then keeps routing later speech from the same or next utterance. After Return, the helper enters a bounded rebinding state and follows the submitted Electron editor's replacement before delivering the continuation. Manual continuous mode retains its configured allowlist.
+- Before a Return command, the helper reads the bound editor, a stateless `gpt-5.6-luna` Responses request conservatively corrects likely ASR errors through a minimal `correctedText` schema, and any changed text is selected and replaced before Return. The capsule shows `CORRECTING`; failures preserve and submit the original text.
 - Separate Swift Accessibility helper for direct Unicode insertion and allowlisted hotkeys. Input Monitoring permission is not used.
 - Local scratch output for checking final transcripts without sending keys to another app.
 - Optional macOS launch-at-login; login startup is hidden and always muted.
@@ -78,6 +79,6 @@ Run `pnpm verify:signing` after `pnpm dist:mac` because it validates the package
 
 - Electron/TypeScript for the authoritative capture coordinator, audio capture, isolated Chromium WebSocket transport, transcript assembly, configuration, and the overlay UI.
 - A narrowly scoped Swift helper for macOS Accessibility text insertion, Return, or configured hotkeys.
-- A local `codex app-server` child process for the Codex login-token lifecycle.
+- A local auth broker for the existing Codex login-token lifecycle and stateless transcript post-edit request.
 
-Authentication material must remain memory-only and must never appear in logs, crash reports, configuration, or generated documents.
+Authentication material must remain in Codex's existing auth document or the broker's in-memory lease and must never appear in this app's logs, crash reports, settings, or generated documents.

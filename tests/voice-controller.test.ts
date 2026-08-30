@@ -37,19 +37,32 @@ class FakeSettingsStore {
 }
 
 class FakeAuthBroker extends EventEmitter {
+  readonly postEdited: string[] = [];
+  correctedText: string | null = null;
+  postEditError: Error | null = null;
+
   async getToken(): Promise<string> {
     return "test-token";
+  }
+
+  async postEdit(text: string): Promise<string> {
+    this.postEdited.push(text);
+    if (this.postEditError) throw this.postEditError;
+    return this.correctedText ?? text;
   }
 
   async dispose(): Promise<void> {}
 }
 
 class FakeActionBridge extends EventEmitter {
+  readonly events: string[] = [];
   readonly inserted: string[] = [];
+  readonly replaced: string[] = [];
   readonly executed: string[] = [];
   readonly targetContexts: Array<string | undefined> = [];
   helperState: "trusted" | "denied" = "trusted";
   fnMonitorAvailable = true;
+  readValue = "";
 
   async status() {
     return {
@@ -73,8 +86,20 @@ class FakeActionBridge extends EventEmitter {
     _targetBundleIds?: string[],
     targetContextId?: string,
   ): Promise<void> {
+    this.events.push(`execute:${command.id}`);
     this.executed.push(command.id);
     this.targetContexts.push(targetContextId);
+  }
+
+  async readText(): Promise<string> {
+    this.events.push("read");
+    return this.readValue;
+  }
+
+  async replaceText(text: string): Promise<void> {
+    this.events.push(`replace:${text}`);
+    this.replaced.push(text);
+    this.readValue = text;
   }
 
   async dispose(): Promise<void> {}
@@ -83,6 +108,7 @@ class FakeActionBridge extends EventEmitter {
 async function createController(): Promise<{
   controller: VoiceController;
   actions: FakeActionBridge;
+  auth: FakeAuthBroker;
 }> {
   const settings = new FakeSettingsStore();
   const auth = new FakeAuthBroker();
@@ -100,10 +126,56 @@ async function createController(): Promise<{
     targetContextId: "123e4567-e89b-42d3-a456-426614174000",
   });
   await controller.markDictationStarted();
-  return { controller, actions };
+  return { controller, actions, auth };
 }
 
 describe("VoiceController segment commands", () => {
+  it("post-edits the captured field before pressing Return", async () => {
+    const { controller, actions, auth } = await createController();
+    actions.readValue = "Typeless를 쓰는데 타임리스 입력이 멈췄어";
+    auth.correctedText = "Typeless를 쓰는데 Typeless 입력이 멈췄어";
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-post-edit",
+      revision: 1,
+      text: "엔터",
+    });
+
+    expect(auth.postEdited).toEqual(["Typeless를 쓰는데 타임리스 입력이 멈췄어"]);
+    expect(actions.replaced).toEqual(["Typeless를 쓰는데 Typeless 입력이 멈췄어"]);
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.events).toEqual([
+      "read",
+      "replace:Typeless를 쓰는데 Typeless 입력이 멈췄어",
+      "execute:codex-send",
+    ]);
+    expect(controller.getSnapshot().postProcessing).toBe(false);
+  });
+
+  it("fails open and sends the original text when post-edit fails", async () => {
+    const { controller, actions, auth } = await createController();
+    actions.readValue = "원본 입력";
+    auth.postEditError = new Error("post-edit unavailable");
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-post-edit-failure",
+      revision: 1,
+      text: "엔터",
+    });
+
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.events).toEqual(["read", "execute:codex-send"]);
+    expect(controller.getSnapshot()).toMatchObject({
+      postProcessing: false,
+      error: "post-edit unavailable Original text was sent.",
+    });
+  });
+
   it("fires an exact stable segment without waiting for the final event", async () => {
     const { controller, actions } = await createController();
 
