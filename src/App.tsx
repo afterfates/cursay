@@ -401,9 +401,9 @@ function SystemView({ snapshot, setSnapshot }: { snapshot: VoiceSnapshot; setSna
               postEditEnabled: !snapshot.settings.postEditEnabled,
             }).then(setSnapshot)}
           >
-            <span>POST-EDIT</span>
-            <strong>CONTEXT CORRECTION</strong>
-            <small>{snapshot.settings.postEditEnabled ? "ON / 12S DEADLINE" : "OFF / DIRECT RETURN"}</small>
+            <span>LIVE REFINE</span>
+            <strong>UTTERANCE CORRECTION</strong>
+            <small>{snapshot.settings.postEditEnabled ? "ON / LUNA MEDIUM / 4S RAW FALLBACK" : "OFF / DIRECT SEGMENTS"}</small>
           </button>
           <button
             className={`login-toggle ${snapshot.settings.launchAtLogin ? "active" : ""}`}

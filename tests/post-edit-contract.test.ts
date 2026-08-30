@@ -4,6 +4,7 @@ import {
   parsePostEditResponse,
   parsePostEditSse,
   POST_EDIT_OUTPUT_SCHEMA,
+  POST_EDIT_REASONING_EFFORT,
 } from "../electron/services/CodexAuthBroker";
 
 describe("post-edit output contract", () => {
@@ -14,16 +15,26 @@ describe("post-edit output contract", () => {
   });
 
   it("builds one stateless direct Responses request", () => {
-    const request = buildPostEditRequest("Typeless 입력") as {
+    const request = buildPostEditRequest("타임리스 입력", "앞 문장에는 Typeless가 있다") as {
       model: string;
       store: boolean;
       stream: boolean;
+      input: Array<{ content: Array<{ text: string }> }>;
+      reasoning: { effort: string };
       text: { format: { strict: boolean; schema: unknown } };
     };
 
     expect(request.model).toBe("gpt-5.6-luna");
     expect(request.store).toBe(false);
     expect(request.stream).toBe(true);
+    expect(request.reasoning.effort).toBe("medium");
+    expect(POST_EDIT_REASONING_EFFORT).toBe("medium");
+    expect(request.input[0]?.content[0]?.text).toContain(
+      "<editing_context>앞 문장에는 Typeless가 있다</editing_context>",
+    );
+    expect(request.input[0]?.content[0]?.text).toContain(
+      "<transcript>타임리스 입력</transcript>",
+    );
     expect(request.text.format.strict).toBe(false);
     expect(request.text.format.schema).toBe(POST_EDIT_OUTPUT_SCHEMA);
     expect(request).not.toHaveProperty("threadId");

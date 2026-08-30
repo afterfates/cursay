@@ -6,7 +6,7 @@
 |---|---|---|
 | Desktop host | `electron/main.ts` | Window, tray, permissions, IPC |
 | Capture coordinator | `electron/services/CaptureCoordinator.ts`, `shared/capture-state.ts` | Authoritative FN/manual capture lifecycle, session and revision ordering |
-| Auth and post-edit | `electron/services/CodexAuthBroker.ts` | Existing Codex login, direct stateless Responses HTTP call, Luna Max structured correction |
+| Auth and live refinement | `electron/services/CodexAuthBroker.ts` | Existing Codex login, direct stateless Responses HTTP call, Luna Medium structured utterance correction |
 | Streaming | `electron/RendererDictationTransport.ts` | Chromium WebSocket session in isolated preload, PCM frames, bounded rollover buffer |
 | Routing | `electron/services/VoiceController.ts` | State machine, frozen Fn target, live segments, final reconciliation, outputs, action routing |
 | Native control | `native/Sources/CodexVoiceActionHelper/main.swift` | Global Fn event tap, single TCC identity, captured AX target registry, background text/PID hotkeys |
@@ -28,7 +28,7 @@
 9. The preload opens dictation WSS through Chromium, sends `session.start`, and keeps the token protocol outside the page world.
 10. Only after `session.started` does the AudioWorklet connect to the capture source and send PCM directly to the preload transport.
 11. The negotiated `segment` stream inserts append-only stable text into the current target binding: the user's focused editor while the captured PID is foreground, or the editor pinned when that PID moved to the background. Server VAD keeps the microphone session open.
-12. `fn` up either locks continuous mode or closes a held capture according to the shared gesture state machine; Fn-down closes an already continuous capture. Closing hides the overlay immediately and aborts any pending command before renderer media teardown joins the serialized stream queue. A final event deduplicates and closes the utterance. Exact commands may fire from an undelivered stable segment or the final event and use the same frozen target. Before a Return command, the helper reads the currently bound field, a direct stateless Luna Max Responses request returns the corrected full text, and any changed result is selected and replaced before Return.
+12. `fn` up either locks continuous mode or closes a held capture according to the shared gesture state machine; Fn-down closes an already continuous capture. Closing hides the overlay immediately and aborts pending refinement before renderer media teardown joins the serialized stream queue. A final event deduplicates and closes the utterance. Exact commands may fire from an undelivered stable segment or the final event and use the same frozen target. With live refinement enabled, a stable segment primes Luna Medium without inserting provisional text; the matching final reuses that result and inserts one corrected utterance. A Return command itself never reads or replaces the full field.
 
 ## Capture lifecycle
 
@@ -48,11 +48,11 @@ For text, the helper revalidates the PID/bundle and active binding but never rew
 
 The API choices follow Apple's [`AXUIElementCreateApplication`](https://developer.apple.com/documentation/applicationservices/1459374-axuielementcreateapplication) and [`CGEvent.postToPid`](https://developer.apple.com/documentation/coregraphics/cgevent/posttopid(_:)) contracts.
 
-## Transcript post-edit
+## Live utterance refinement
 
-Context correction is disabled by default and exposed as an explicit opt-in setting. With it off, Return commands skip the editor read, network request, and replacement path and dispatch Return immediately. When enabled, Return commands call `POST https://chatgpt.com/backend-api/codex/responses` directly with `gpt-5.6-luna`, `reasoning.effort: "max"`, `store: false`, and no thread, session, or previous-response identifier. The non-strict JSON schema requires only `correctedText`; unrelated fields are allowed and ignored. The English system prompt preserves the language, script, code-switching, meaning, wording, tone, and detail of the captured field while correcting likely ASR errors.
+Context correction is disabled by default and remains an explicit opt-in. With it off, the existing append-only stable-segment path is unchanged. With it on, a non-command `transcript.segment` is held from external insertion and immediately primes `POST https://chatgpt.com/backend-api/codex/responses` with `gpt-5.6-luna`, `reasoning.effort: "medium"`, `store: false`, and no thread, session, or previous-response identifier. A bounded read of the captured field is reference-only context. The schema requires only `correctedText`, and the prompt requires the model to return only the current utterance rather than the context.
 
-The native helper reads the frozen element's `AXValue` but never writes `AXValue`. If the corrected text changed, it selects the full editable range with `AXSelectedTextRange`, writes through `AXSelectedText`, and then dispatches Return. While the model is running, the capsule shows elapsed time such as `CORRECTING 2.4S`; completion, ordinary failure, and timeout have separate states. The direct request shares an AbortSignal with the command and has a 12-second total deadline. Fn stop, manual stop, or the Escape shortcut aborts outside the serialized transcript queue and invalidates the operation identity, so a late response cannot replace text or dispatch Return. Ordinary non-timeout failures retain fail-open submission of the original text; cancellation and timeout are fail-closed and suppress Return.
+When `transcript.final` arrives, an exact matching speculative request is reused; a changed final aborts the stale request and starts one request for the final text. The corrected utterance is inserted once with no provisional write and no `AXValue`/whole-field replacement. Ordinary failure or the four-second request deadline fails open to one raw-final insertion. Fn stop, manual stop, or Escape aborts all speculative requests outside the serialized queue; late responses cannot insert text. Exact consumed commands bypass refinement. If ordinary speech precedes a command in the same utterance, its already-primed prefix is committed before the hotkey, then the command boundary is consumed. Return invalidates the cached field context so continuation speech targets the new editor state.
 
 ## Permission sequence
 
@@ -73,4 +73,4 @@ Launch-at-login is optional and off by default. The packaged app writes a user-o
 
 ## Test boundary
 
-`pnpm test` covers protocol configuration, event validation, revision/sequence deduplication, exact command safety, cooldown, secret redaction, the minimal `correctedText` contract, post-edit ordering, cancellation preemption, stop-queue preemption, and timeout suppression of Return. It does not touch media devices, call the post-edit endpoint, or post CGEvents. `pnpm build:native` compiles and signs the helper but does not launch it. `pnpm verify:signing` validates only packaged code signatures and designated requirements; it does not request TCC permissions.
+`pnpm test` covers protocol configuration, event validation, revision/sequence deduplication, exact command safety, cooldown, secret redaction, the minimal `correctedText` contract, speculative reuse, single insertion, raw fallback, command-prefix ordering, and cancellation preemption. It does not touch media devices, call the refinement endpoint, or post CGEvents. `pnpm build:native` compiles and signs the helper but does not launch it. `pnpm verify:signing` validates only packaged code signatures and designated requirements; it does not request TCC permissions.

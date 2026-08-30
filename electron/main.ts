@@ -125,10 +125,10 @@ function broadcast(snapshot: VoiceSnapshot): void {
     const presentation = snapshot.postProcessingState === "correcting"
       ? { mode: "correcting" as const, statusText: "CORRECTING" }
       : snapshot.postProcessingState === "timed-out"
-        ? { mode: "post-timeout" as const, statusText: "TIMED OUT" }
+        ? { mode: "post-timeout" as const, statusText: "RAW / TIMEOUT" }
         : snapshot.postProcessingState === "failed"
-          ? { mode: "post-failed" as const, statusText: "FAILED / SENT" }
-          : { mode: "post-success" as const, statusText: "SENT" };
+          ? { mode: "post-failed" as const, statusText: "RAW / FAILED" }
+          : { mode: "post-success" as const, statusText: "REFINED" };
     clearOverlayHideTimer();
     renderPushToTalkOverlay({
       mode: presentation.mode,

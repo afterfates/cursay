@@ -33,15 +33,17 @@ const CHATGPT_ACCOUNT_ID_CLAIM = "https://api.openai.com/auth.chatgpt_account_id
 const CHATGPT_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const POST_EDIT_MODEL = "gpt-5.6-luna";
-export const POST_EDIT_TIMEOUT_MS = 12_000;
+export const POST_EDIT_REASONING_EFFORT = "medium";
+export const POST_EDIT_TIMEOUT_MS = 4_000;
 const POST_EDIT_SYSTEM_PROMPT = `You are a conservative multilingual ASR post-editor.
 
-Correct only likely speech-transcription errors using the full text as context.
+Correct only likely speech-transcription errors in the transcript.
+The editing context is reference material only. Never copy, continue, summarize, or return it.
 Preserve the user's meaning, wording, tone, level of detail, language, script, and intentional code-switching.
 When a likely phonetic mistranscription refers to a product or technical term already written elsewhere in the text, reuse that exact existing spelling.
 Do not translate, summarize, paraphrase, formalize, shorten, reorganize, or add content.
 If a word is uncertain, leave it unchanged.
-Return the corrected full text through the provided output schema.
+Return only the corrected transcript through the provided output schema.
 
 <examples>
   <example>Typeless를 쓰는데 타임리스 입력이 멈췄어 -> Typeless를 쓰는데 Typeless 입력이 멈췄어</example>
@@ -86,7 +88,13 @@ export function parsePostEditResponse(value: string): string {
   return parsed.correctedText;
 }
 
-export function buildPostEditRequest(text: string): Record<string, unknown> {
+export function buildPostEditRequest(
+  text: string,
+  contextText = "",
+): Record<string, unknown> {
+  const context = contextText.trim()
+    ? `<editing_context>${escapeXml(contextText)}</editing_context>\n`
+    : "";
   return {
     model: POST_EDIT_MODEL,
     instructions: POST_EDIT_SYSTEM_PROMPT,
@@ -95,13 +103,13 @@ export function buildPostEditRequest(text: string): Record<string, unknown> {
       role: "user",
       content: [{
         type: "input_text",
-        text: `<transcript>${escapeXml(text)}</transcript>`,
+        text: `${context}<transcript>${escapeXml(text)}</transcript>`,
       }],
     }],
     tools: [],
     tool_choice: "auto",
     parallel_tool_calls: false,
-    reasoning: { effort: "max" },
+    reasoning: { effort: POST_EDIT_REASONING_EFFORT },
     store: false,
     stream: true,
     include: [],
@@ -283,7 +291,11 @@ export class CodexAuthBroker extends EventEmitter {
     }
   }
 
-  async postEdit(text: string, signal?: AbortSignal): Promise<string> {
+  async postEdit(
+    text: string,
+    signal?: AbortSignal,
+    contextText = "",
+  ): Promise<string> {
     if (!text) return text;
     const timeoutSignal = AbortSignal.timeout(POST_EDIT_TIMEOUT_MS);
     const requestSignal = signal
@@ -291,11 +303,21 @@ export class CodexAuthBroker extends EventEmitter {
       : timeoutSignal;
     try {
       requestSignal.throwIfAborted();
-      let response = await this.sendDirectPostEdit(text, false, requestSignal);
+      let response = await this.sendDirectPostEdit(
+        text,
+        contextText,
+        false,
+        requestSignal,
+      );
       if (response.status === 401) {
         await response.body?.cancel();
         this.invalidate();
-        response = await this.sendDirectPostEdit(text, true, requestSignal);
+        response = await this.sendDirectPostEdit(
+          text,
+          contextText,
+          true,
+          requestSignal,
+        );
       }
       const body = await response.text();
       if (!response.ok) {
@@ -332,6 +354,7 @@ export class CodexAuthBroker extends EventEmitter {
 
   private async sendDirectPostEdit(
     text: string,
+    contextText: string,
     forceRefresh: boolean,
     signal: AbortSignal,
   ): Promise<Response> {
@@ -347,7 +370,7 @@ export class CodexAuthBroker extends EventEmitter {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
       },
-      body: JSON.stringify(buildPostEditRequest(text)),
+      body: JSON.stringify(buildPostEditRequest(text, contextText)),
       signal,
     });
   }
