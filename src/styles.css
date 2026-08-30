@@ -841,13 +841,52 @@ button:disabled {
   letter-spacing: -0.09em;
 }
 
-.target-id {
-  overflow: hidden;
-  padding: 11px;
+.target-identity {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 9px;
   border: 1px solid var(--ink-950);
-  font: 700 10px/1 var(--mono);
+}
+
+.target-app-icon {
+  display: block;
+  width: 44px;
+  height: 44px;
+  border: 1px solid color-mix(in srgb, var(--ink-950) 24%, transparent);
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+.target-app-icon-fallback {
+  display: grid;
+  place-items: center;
+  color: var(--paper-50);
+  background: var(--ink-950);
+  font: 800 18px/1 var(--display);
+}
+
+.target-identity > div {
+  min-width: 0;
+}
+
+.target-identity strong,
+.target-identity span:not(.target-app-icon) {
+  display: block;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.target-identity strong {
+  margin-bottom: 6px;
+  font: 850 14px/1 var(--display);
+}
+
+.target-identity span:not(.target-app-icon) {
+  font: 700 9px/1 var(--mono);
 }
 
 .target-panel p,

@@ -155,6 +155,11 @@ function LiveView({
       : capture.phase === "stopping"
         ? capture.error ? "RECOVERING…" : "STOPPING…"
         : "START LISTENING";
+  const targetBundleId = capture.targetBundleId ?? snapshot.activeTargetBundleId;
+  const targetDisplayName = targetBundleId === "com.openai.codex"
+    ? "Codex"
+    : capture.targetDisplayName ?? targetBundleId ?? "Frontmost editor";
+  const targetInitial = Array.from(targetDisplayName)[0]?.toUpperCase() ?? "•";
 
   return (
     <section className="view live-view">
@@ -215,7 +220,19 @@ function LiveView({
           <section className="paper-panel target-panel">
             <div className="section-label"><span>PUSH TARGET</span><b>01</b></div>
             <h2>FN-DOWN<br />APP.</h2>
-            <div className="target-id">{snapshot.activeTargetBundleId ?? "FRONTMOST EDITOR"}</div>
+            <div className="target-identity">
+              {capture.targetIconDataUrl ? (
+                <img className="target-app-icon" src={capture.targetIconDataUrl} alt="" />
+              ) : (
+                <span className="target-app-icon target-app-icon-fallback" aria-hidden="true">
+                  {targetInitial}
+                </span>
+              )}
+              <div>
+                <strong>{targetDisplayName}</strong>
+                <span>{targetBundleId ?? "FRONTMOST EDITOR"}</span>
+              </div>
+            </div>
             <p>{capture.targetContextId ? "AX TARGET PINNED / BACKGROUND" : "FOREGROUND FALLBACK"}</p>
           </section>
           <section className="dark-panel command-panel">

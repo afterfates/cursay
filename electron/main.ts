@@ -30,6 +30,10 @@ import { SettingsStore } from "./services/SettingsStore.js";
 import { VoiceController } from "./services/VoiceController.js";
 import { LoginLaunchAgent } from "./services/LoginLaunchAgent.js";
 import { CaptureCoordinator } from "./services/CaptureCoordinator.js";
+import {
+  getTargetIconCacheKey,
+  getTargetIconCandidates,
+} from "./services/TargetIconResolver.js";
 
 let mainWindow: BrowserWindow | null = null;
 let pushToTalkOverlay: BrowserWindow | null = null;
@@ -230,22 +234,44 @@ function handlePushToTalk(event: PushToTalkEvent): void {
     event.targetBundlePath &&
     state.targetContextId === event.targetContextId
   ) {
-    void loadTargetIcon(event.targetBundlePath, event.targetContextId);
+    void loadTargetIcon(
+      event.targetBundlePath,
+      event.targetContextId,
+      event.targetBundleId,
+    );
   }
 }
 
-async function loadTargetIcon(bundlePath: string, targetContextId: string): Promise<void> {
-  let pending = targetIconCache.get(bundlePath);
+async function resolveTargetIcon(
+  bundlePath: string,
+  bundleId: string | null,
+): Promise<string | null> {
+  for (const candidate of getTargetIconCandidates(bundlePath, bundleId)) {
+    const customIcon = nativeImage.createFromPath(candidate);
+    if (!customIcon.isEmpty()) {
+      return customIcon.resize({ width: 64, height: 64, quality: "best" }).toDataURL();
+    }
+  }
+
+  const appIcon = await app.getFileIcon(bundlePath, { size: "normal" });
+  if (appIcon.isEmpty()) return null;
+  return appIcon.resize({ width: 64, height: 64, quality: "best" }).toDataURL();
+}
+
+async function loadTargetIcon(
+  bundlePath: string,
+  targetContextId: string,
+  bundleId: string | null,
+): Promise<void> {
+  const cacheKey = getTargetIconCacheKey(bundlePath, bundleId);
+  let pending = targetIconCache.get(cacheKey);
   if (!pending) {
     if (targetIconCache.size >= 64) {
       const oldest = targetIconCache.keys().next().value;
       if (typeof oldest === "string") targetIconCache.delete(oldest);
     }
-    pending = app.getFileIcon(bundlePath, { size: "normal" }).then((icon) => {
-      if (icon.isEmpty()) return null;
-      return icon.resize({ width: 32, height: 32, quality: "best" }).toDataURL();
-    }).catch(() => null);
-    targetIconCache.set(bundlePath, pending);
+    pending = resolveTargetIcon(bundlePath, bundleId).catch(() => null);
+    targetIconCache.set(cacheKey, pending);
   }
   const dataUrl = await pending;
   if (dataUrl) captureCoordinator.setTargetIcon(targetContextId, dataUrl);
