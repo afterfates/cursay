@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   app,
   BrowserWindow,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -47,24 +48,40 @@ const captureTargetContexts = new Map<number, string>();
 const targetIconCache = new Map<string, Promise<string | null>>();
 let overlayHideTimer: NodeJS.Timeout | null = null;
 let overlayMicrophoneLevel = 0;
+const ESCAPE_ACCELERATOR = "Escape";
 
 const OVERLAY_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
 *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}
-body{display:grid;place-items:center}.pill{display:flex;align-items:center;justify-content:center;width:92px;height:34px;padding:0 10px;border:1px solid rgba(255,255,255,.32);border-radius:17px;background:rgba(0,0,0,.90);box-shadow:0 8px 24px rgba(0,0,0,.28);backdrop-filter:blur(18px);transform:translateZ(0);transition:width 210ms cubic-bezier(.2,.82,.2,1),border-color 180ms ease,background-color 180ms ease}
-.target{display:flex;align-items:center;justify-content:center;width:0;height:20px;margin-right:0;opacity:0;overflow:hidden;transform:translateX(8px) scale(.72);transform-origin:center;transition:width 210ms cubic-bezier(.2,.82,.2,1),margin-right 210ms cubic-bezier(.2,.82,.2,1),opacity 130ms ease,transform 210ms cubic-bezier(.2,.82,.2,1)}
+body{display:grid;place-items:center}.pill{position:relative;display:flex;align-items:center;justify-content:center;width:92px;height:34px;padding:0 8px;border:1px solid rgba(255,255,255,.32);border-radius:17px;background:rgba(0,0,0,.90);box-shadow:0 8px 24px rgba(0,0,0,.28);backdrop-filter:blur(18px);transform:translateZ(0);transition:width 210ms cubic-bezier(.2,.82,.2,1),border-color 180ms ease,background-color 180ms ease}
+.target{position:absolute;top:50%;left:8px;display:flex;align-items:center;justify-content:center;width:18px;height:18px;opacity:0;transform:translate(-7px,-50%) scale(.72);transform-origin:center;transition:opacity 130ms ease,transform 210ms cubic-bezier(.2,.82,.2,1)}
 .target img,.target-fallback{display:block;width:18px;height:18px;flex:0 0 18px;border-radius:4px}.target img{object-fit:contain;filter:drop-shadow(0 1px 2px rgba(0,0,0,.35))}.target-fallback{display:grid;place-items:center;background:rgba(255,255,255,.14);color:rgba(255,255,255,.85);font:700 9px/1 -apple-system,BlinkMacSystemFont,sans-serif}.target img[src]{display:block}.target img:not([src]){display:none}.target img[src]+.target-fallback{display:none}
-.target-background,.target-rebinding{width:122px}.target-background .target,.target-rebinding .target,.target-invalid .target{width:18px;margin-right:9px;opacity:1;transform:translateX(0) scale(1)}
+.target-background .target,.target-rebinding .target,.target-invalid .target,.correcting .target,.post-timeout .target,.post-failed .target,.post-success .target{opacity:1;transform:translate(0,-50%) scale(1)}
 .target-rebinding .target{animation:targetPulse .7s ease-in-out infinite}.target-invalid{width:154px;border-color:rgba(255,118,105,.58);background:rgba(24,6,5,.94)}
 .status{max-width:0;overflow:hidden;white-space:nowrap;opacity:0;color:#ffaaa1;font:600 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:-.01em;transition:max-width 210ms cubic-bezier(.2,.82,.2,1),opacity 130ms ease,margin-left 210ms ease}.target-invalid .status{max-width:78px;opacity:1;margin-left:8px}.target-invalid .wave{width:0;opacity:0;overflow:hidden}
-.wave{display:flex;width:38px;height:18px;flex:0 0 auto;align-items:center;justify-content:flex-start;gap:2px;opacity:1;transition:width 210ms cubic-bezier(.2,.82,.2,1),opacity 130ms ease}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:999px;background:rgba(255,255,255,.82);opacity:.58;transition:height 50ms linear,opacity 80ms linear,background-color 160ms ease}
-.correcting{width:164px;border-color:rgba(242,209,139,.54);background:rgba(20,16,7,.94)}.correcting .wave{width:0;opacity:0;overflow:hidden}.correcting .status{max-width:82px;opacity:1;margin-left:8px;color:#f2d18b;font-size:8px;font-weight:700;letter-spacing:.08em}
+.wave{display:flex;width:38px;height:18px;flex:0 0 auto;align-items:center;justify-content:flex-start;gap:2px;opacity:1;transform:translateX(0);transition:width 210ms cubic-bezier(.2,.82,.2,1),opacity 130ms ease,transform 210ms cubic-bezier(.2,.82,.2,1)}.target-background .wave,.target-rebinding .wave{transform:translateX(9px)}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:999px;background:rgba(255,255,255,.82);opacity:.58;transition:height 50ms linear,opacity 80ms linear,background-color 160ms ease}
+.correcting,.post-timeout,.post-failed,.post-success{width:150px;justify-content:flex-start;padding-right:8px;padding-left:36px}.correcting{border-color:rgba(242,209,139,.54);background:rgba(20,16,7,.94)}.correcting .wave,.post-timeout .wave,.post-failed .wave,.post-success .wave{width:0;opacity:0;overflow:hidden}.correcting .status,.post-timeout .status,.post-failed .status,.post-success .status{max-width:106px;opacity:1;margin-left:0;font-size:8px;font-weight:700;letter-spacing:.08em}.correcting .status{color:#f2d18b}.post-timeout,.post-failed{border-color:rgba(255,118,105,.58);background:rgba(24,6,5,.94)}.post-timeout .status,.post-failed .status{color:#ffaaa1}.post-success{width:104px;border-color:rgba(157,226,176,.48);background:rgba(6,22,11,.94)}.post-success .status{color:#9de2b0}
 .continuous .bar{background:#8fc7ff}.processing .bar{height:4px!important;background:#f2d18b;animation:process .75s ease-in-out infinite}.processing .bar:nth-child(2n){animation-delay:.12s}.processing .bar:nth-child(3n){animation-delay:.24s}.done .bar{height:4px!important;background:#9de2b0;animation:none}.error .bar{height:4px!important;background:#ff8f86;animation:none}
 @keyframes process{0%,100%{opacity:.3;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
-@keyframes targetPulse{0%,100%{opacity:.58;transform:scale(.88)}50%{opacity:1;transform:scale(1)}}
+@keyframes targetPulse{0%,100%{opacity:.58;transform:translate(0,-50%) scale(.88)}50%{opacity:1;transform:translate(0,-50%) scale(1)}}
 </style></head><body><div id="pill" class="pill listening target-none" role="status" aria-label="listening"><div class="target" aria-hidden="true"><img id="target-icon" alt=""><span id="target-fallback" class="target-fallback">•</span></div><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><span id="status" class="status">연결 끊김</span></div>
-<script>(function(){var pill=document.getElementById('pill');var icon=document.getElementById('target-icon');var fallback=document.getElementById('target-fallback');var status=document.getElementById('status');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='listening';var binding='none';var noiseFloor=.015;function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.58'})}window.setOverlayState=function(value){var previous=mode;mode=value.mode;binding=value.binding||'none';pill.className='pill '+mode+' target-'+binding;var name=typeof value.displayName==='string'&&value.displayName?value.displayName:'대상 앱';var image=typeof value.iconDataUrl==='string'&&value.iconDataUrl.indexOf('data:image/png;base64,')===0?value.iconDataUrl:'';if(image)icon.setAttribute('src',image);else icon.removeAttribute('src');fallback.textContent=Array.from(name)[0]||'•';status.textContent=value.statusText||'연결 끊김';pill.setAttribute('aria-label',binding==='invalid'?name+' 연결 끊김':mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=(mode==='listening'||mode==='continuous')&&binding!=='invalid';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if((mode!=='listening'&&mode!=='continuous')||binding==='invalid')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(16*sample))+'px';bar.style.opacity=String(.58+.42*sample)})};reset()})();</script></body></html>`;
+<script>(function(){var pill=document.getElementById('pill');var icon=document.getElementById('target-icon');var fallback=document.getElementById('target-fallback');var status=document.getElementById('status');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='listening';var binding='none';var noiseFloor=.015;var correctionStartedAt=0;var correctionTimer=0;var staticStatus='연결 끊김';function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.58'})}function stopCorrectionClock(){if(correctionTimer)clearInterval(correctionTimer);correctionTimer=0;correctionStartedAt=0}function updateStatus(){if(mode==='correcting'&&correctionStartedAt>0){var elapsed=Math.max(0,Date.now()-correctionStartedAt)/1000;status.textContent='CORRECTING '+elapsed.toFixed(1)+'S'}else{status.textContent=staticStatus}}window.setOverlayState=function(value){var previous=mode;mode=value.mode;binding=value.binding||'none';pill.className='pill '+mode+' target-'+binding;var name=typeof value.displayName==='string'&&value.displayName?value.displayName:'대상 앱';var image=typeof value.iconDataUrl==='string'&&value.iconDataUrl.indexOf('data:image/png;base64,')===0?value.iconDataUrl:'';if(image)icon.setAttribute('src',image);else icon.removeAttribute('src');fallback.textContent=Array.from(name)[0]||'•';staticStatus=value.statusText||'연결 끊김';var startedAt=Number(value.startedAt)||0;if(mode==='correcting'&&startedAt>0){if(correctionStartedAt!==startedAt){stopCorrectionClock();correctionStartedAt=startedAt;correctionTimer=setInterval(updateStatus,100)}updateStatus()}else{stopCorrectionClock();updateStatus()}pill.setAttribute('aria-label',binding==='invalid'?name+' 연결 끊김':mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=(mode==='listening'||mode==='continuous')&&binding!=='invalid';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if((mode!=='listening'&&mode!=='continuous')||binding==='invalid')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(16*sample))+'px';bar.style.opacity=String(.58+.42*sample)})};reset()})();</script></body></html>`;
+
+function updateEscapeCancellationShortcut(snapshot: VoiceSnapshot): void {
+  if (snapshot.postProcessing) {
+    if (!globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
+      globalShortcut.register(ESCAPE_ACCELERATOR, () => {
+        if (!controller?.getSnapshot().postProcessing) return;
+        captureCoordinator.request("stop");
+      });
+    }
+    return;
+  }
+  if (globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
+    globalShortcut.unregister(ESCAPE_ACCELERATOR);
+  }
+}
 
 function getHelperAppPath(): string {
   const bundle = "Codex Voice Control.app";
@@ -92,19 +109,34 @@ function broadcast(snapshot: VoiceSnapshot): void {
   if (snapshot.phase === "error") {
     captureCoordinator.fail(snapshot.error ?? "Voice capture failed.");
   }
+  updateEscapeCancellationShortcut(snapshot);
   const capture = captureCoordinator.getState();
   if (
-    snapshot.postProcessing &&
+    snapshot.postProcessingState !== "idle" &&
     (capture.phase === "starting" || capture.phase === "active") &&
     capture.targetBinding !== "invalid"
   ) {
+    if (snapshot.postProcessingState === "cancelled") {
+      clearOverlayHideTimer();
+      pushToTalkOverlay?.hide();
+      updateTray(snapshot, capture);
+      return;
+    }
+    const presentation = snapshot.postProcessingState === "correcting"
+      ? { mode: "correcting" as const, statusText: "CORRECTING" }
+      : snapshot.postProcessingState === "timed-out"
+        ? { mode: "post-timeout" as const, statusText: "TIMED OUT" }
+        : snapshot.postProcessingState === "failed"
+          ? { mode: "post-failed" as const, statusText: "FAILED / SENT" }
+          : { mode: "post-success" as const, statusText: "SENT" };
     clearOverlayHideTimer();
     renderPushToTalkOverlay({
-      mode: "correcting",
+      mode: presentation.mode,
       binding: capture.targetBinding,
       displayName: capture.targetDisplayName,
       iconDataUrl: capture.targetIconDataUrl,
-      statusText: "CORRECTING",
+      statusText: presentation.statusText,
+      startedAt: snapshot.postProcessingStartedAt,
     }, capture);
   } else {
     updateCaptureOverlay(capture);
@@ -152,11 +184,12 @@ function positionPushToTalkOverlay(): void {
 }
 
 function renderPushToTalkOverlay(value: {
-  mode: "listening" | "continuous" | "correcting" | "processing" | "done" | "error";
+  mode: "listening" | "continuous" | "correcting" | "post-timeout" | "post-failed" | "post-success" | "processing" | "done" | "error";
   binding: CaptureState["targetBinding"];
   displayName: string | null;
   iconDataUrl: string | null;
   statusText: string | null;
+  startedAt?: number | null;
 }, expected: CaptureState): void {
   const overlay = pushToTalkOverlay;
   if (!overlay || overlay.isDestroyed()) return;
@@ -314,14 +347,7 @@ function updateCaptureOverlay(state: CaptureState): void {
 
   overlayMicrophoneLevel = 0;
   if (state.phase === "stopping") {
-    renderPushToTalkOverlay({
-      mode: state.error ? "error" : "processing",
-      binding: state.targetBinding,
-      displayName: state.targetDisplayName,
-      iconDataUrl: state.targetIconDataUrl,
-      statusText: state.targetBinding === "invalid" ? "연결 끊김" : null,
-    }, state);
-    hidePushToTalkOverlayAfter(5_000, state);
+    pushToTalkOverlay?.hide();
     return;
   }
 
@@ -336,6 +362,9 @@ function updateCaptureOverlay(state: CaptureState): void {
 }
 
 function broadcastCaptureState(state: CaptureState): void {
+  if (state.phase === "stopping") {
+    controller?.cancelPendingAction("Voice capture was stopped.");
+  }
   if (state.targetContextId) {
     captureTargetContexts.set(state.sessionId, state.targetContextId);
   }
@@ -607,6 +636,9 @@ else {
 app.on("activate", showWindow);
 app.on("before-quit", () => {
   quitting = true;
+  if (globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
+    globalShortcut.unregister(ESCAPE_ACCELERATOR);
+  }
   void controller?.dispose();
 });
 app.on("window-all-closed", () => {

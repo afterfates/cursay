@@ -2,7 +2,10 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { VoiceController } from "../electron/services/VoiceController";
 import type { ActionBridge } from "../electron/services/ActionBridge";
-import type { CodexAuthBroker } from "../electron/services/CodexAuthBroker";
+import {
+  PostEditTimeoutError,
+  type CodexAuthBroker,
+} from "../electron/services/CodexAuthBroker";
 import type { SettingsStore } from "../electron/services/SettingsStore";
 import {
   DEFAULT_SETTINGS,
@@ -40,13 +43,15 @@ class FakeAuthBroker extends EventEmitter {
   readonly postEdited: string[] = [];
   correctedText: string | null = null;
   postEditError: Error | null = null;
+  postEditHandler: ((text: string, signal?: AbortSignal) => Promise<string>) | null = null;
 
   async getToken(): Promise<string> {
     return "test-token";
   }
 
-  async postEdit(text: string): Promise<string> {
+  async postEdit(text: string, signal?: AbortSignal): Promise<string> {
     this.postEdited.push(text);
+    if (this.postEditHandler) return this.postEditHandler(text, signal);
     if (this.postEditError) throw this.postEditError;
     return this.correctedText ?? text;
   }
@@ -152,6 +157,7 @@ describe("VoiceController segment commands", () => {
       "execute:codex-send",
     ]);
     expect(controller.getSnapshot().postProcessing).toBe(false);
+    expect(controller.getSnapshot().postProcessingState).toBe("succeeded");
   });
 
   it("fails open and sends the original text when post-edit fails", async () => {
@@ -172,7 +178,102 @@ describe("VoiceController segment commands", () => {
     expect(actions.events).toEqual(["read", "execute:codex-send"]);
     expect(controller.getSnapshot()).toMatchObject({
       postProcessing: false,
+      postProcessingState: "failed",
       error: "post-edit unavailable Original text was sent.",
+    });
+  });
+
+  it("cancels an in-flight correction without replacing text or pressing Return", async () => {
+    const { controller, actions, auth } = await createController();
+    actions.readValue = "아직 보정 중인 입력";
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    auth.postEditHandler = (_text, signal) => new Promise<string>((_resolve, reject) => {
+      markStarted?.();
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+
+    const pendingCommand = controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-cancel-post-edit",
+      revision: 1,
+      text: "엔터",
+    });
+    await started;
+
+    expect(controller.getSnapshot()).toMatchObject({
+      postProcessing: true,
+      postProcessingState: "correcting",
+    });
+    expect(controller.cancelPendingAction("test cancellation")).toBe(true);
+    await pendingCommand;
+
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual([]);
+    expect(controller.getSnapshot()).toMatchObject({
+      postProcessing: false,
+      postProcessingState: "cancelled",
+    });
+    expect(controller.getSnapshot().commandLog[0]?.status).toBe("blocked");
+  });
+
+  it("does not press Return after the correction deadline expires", async () => {
+    const { controller, actions, auth } = await createController();
+    actions.readValue = "시간 초과 입력";
+    auth.postEditHandler = async () => {
+      throw new PostEditTimeoutError();
+    };
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-timeout-post-edit",
+      revision: 1,
+      text: "엔터",
+    });
+
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual([]);
+    expect(controller.getSnapshot()).toMatchObject({
+      postProcessing: false,
+      postProcessingState: "timed-out",
+      error: "Correction timed out after 12 seconds. Return was cancelled.",
+    });
+    expect(controller.getSnapshot().commandLog[0]?.status).toBe("blocked");
+  });
+
+  it("lets stop preempt the serialized correction queue", async () => {
+    const { controller, actions, auth } = await createController();
+    actions.readValue = "종료 전에 보정 중인 입력";
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    auth.postEditHandler = (_text, signal) => new Promise<string>((_resolve, reject) => {
+      markStarted?.();
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+
+    const pendingCommand = controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-stop-post-edit",
+      revision: 1,
+      text: "엔터",
+    });
+    await started;
+    const stopping = controller.stop();
+    await Promise.all([pendingCommand, stopping]);
+
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual([]);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "disabled",
+      postProcessing: false,
+      postProcessingState: "idle",
     });
   });
 

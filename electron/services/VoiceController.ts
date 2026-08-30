@@ -13,6 +13,7 @@ import type {
   TranscriptEntry,
   VoiceSnapshot,
   MicrophonePermissionState,
+  PostProcessingState,
 } from "../../shared/contracts.js";
 import { createInitialSnapshot } from "../../shared/contracts.js";
 import {
@@ -31,10 +32,20 @@ import {
   type TranscriptUpdate,
 } from "../../shared/transcript-assembler.js";
 import { ActionBridge } from "./ActionBridge.js";
-import { CodexAuthBroker } from "./CodexAuthBroker.js";
+import {
+  CodexAuthBroker,
+  POST_EDIT_TIMEOUT_MS,
+  PostEditCancelledError,
+  PostEditTimeoutError,
+} from "./CodexAuthBroker.js";
 import { SettingsStore } from "./SettingsStore.js";
 
 const DICTATION_URL = "wss://chatgpt.com/backend-api/dictation/stream";
+
+interface PostProcessingOperation {
+  id: string;
+  controller: AbortController;
+}
 
 export class VoiceController extends EventEmitter {
   private snapshot: VoiceSnapshot;
@@ -50,6 +61,8 @@ export class VoiceController extends EventEmitter {
   private sessionTargetBundleIds: string[] | null = null;
   private sessionTargetContextId: string | null = null;
   private operation: Promise<void> = Promise.resolve();
+  private activePostProcessing: PostProcessingOperation | null = null;
+  private postProcessingResetTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly settingsStore: SettingsStore,
@@ -182,6 +195,7 @@ export class VoiceController extends EventEmitter {
   }
 
   async stop(): Promise<VoiceSnapshot> {
+    this.cancelPendingAction("Voice capture was stopped.");
     await this.enqueue(async () => {
       if (this.snapshot.phase === "disabled") return;
       this.snapshot.phase = "closing";
@@ -243,8 +257,24 @@ export class VoiceController extends EventEmitter {
   }
 
   async dispose(): Promise<void> {
+    this.cancelPendingAction("Voice Control was closed.");
+    this.clearPostProcessingResetTimer();
     await this.actionBridge.dispose();
     await this.authBroker.dispose();
+  }
+
+  cancelPendingAction(message = "Voice action was cancelled."): boolean {
+    const operation = this.activePostProcessing;
+    if (!operation) return false;
+    this.activePostProcessing = null;
+    operation.controller.abort(new PostEditCancelledError(message));
+    this.clearPostProcessingResetTimer();
+    this.snapshot.postProcessing = false;
+    this.snapshot.postProcessingState = "cancelled";
+    this.snapshot.postProcessingStartedAt = null;
+    this.publish();
+    this.schedulePostProcessingReset("cancelled", 800);
+    return true;
   }
 
   private async handleDictationEvent(event: DictationEvent): Promise<void> {
@@ -542,44 +572,79 @@ export class VoiceController extends EventEmitter {
     const targets = this.sessionTargetBundleIds ?? command.targetBundleIds;
     const targetContextId = this.sessionTargetContextId ?? undefined;
     const shouldPostEdit = command.action.key === "return" && Boolean(targetContextId);
+    let postProcessing: PostProcessingOperation | null = null;
+    let postProcessingResult: Exclude<PostProcessingState, "idle" | "correcting"> = "succeeded";
+    let shouldExecute = true;
 
     if (shouldPostEdit) {
-      this.snapshot.postProcessing = true;
-      this.publish();
+      postProcessing = this.beginPostProcessing();
       try {
         const originalText = await this.actionBridge.readText(
           targets,
           targetContextId!,
         );
+        this.assertPostProcessingCurrent(postProcessing);
         if (originalText) {
-          const correctedText = await this.authBroker.postEdit(originalText);
+          const correctedText = await this.authBroker.postEdit(
+            originalText,
+            postProcessing.controller.signal,
+          );
+          this.assertPostProcessingCurrent(postProcessing);
           if (correctedText !== originalText) {
             await this.actionBridge.replaceText(
               correctedText,
               targets,
               targetContextId!,
             );
+            this.assertPostProcessingCurrent(postProcessing);
           }
         }
       } catch (error) {
-        const detail = error instanceof Error ? error.message : "Post-edit failed.";
-        this.snapshot.error = `${detail} Original text was sent.`;
+        if (
+          error instanceof PostEditCancelledError ||
+          !this.isPostProcessingCurrent(postProcessing)
+        ) {
+          status = "blocked";
+          shouldExecute = false;
+          postProcessingResult = "cancelled";
+        } else if (error instanceof PostEditTimeoutError) {
+          status = "blocked";
+          shouldExecute = false;
+          postProcessingResult = "timed-out";
+          this.snapshot.error = `Correction timed out after ${POST_EDIT_TIMEOUT_MS / 1_000} seconds. Return was cancelled.`;
+        } else {
+          postProcessingResult = "failed";
+          const detail = error instanceof Error ? error.message : "Post-edit failed.";
+          this.snapshot.error = `${detail} Original text was sent.`;
+        }
+      }
+      if (
+        shouldExecute &&
+        !this.isPostProcessingCurrent(postProcessing)
+      ) {
+        status = "blocked";
+        shouldExecute = false;
+        postProcessingResult = "cancelled";
       }
     }
 
-    try {
-      await this.actionBridge.execute(
-        command,
-        targets,
-        targetContextId,
-      );
-    } catch {
-      status = "blocked";
-    } finally {
-      if (shouldPostEdit) {
-        this.snapshot.postProcessing = false;
-        this.publish();
+    if (shouldExecute) {
+      try {
+        await this.actionBridge.execute(
+          command,
+          targets,
+          targetContextId,
+        );
+      } catch {
+        status = "blocked";
+        if (postProcessing) {
+          postProcessingResult = "failed";
+          this.snapshot.error = "Return could not be sent to the captured target.";
+        }
       }
+    }
+    if (postProcessing && this.isPostProcessingCurrent(postProcessing)) {
+      this.finishPostProcessing(postProcessing, postProcessingResult);
     }
     this.snapshot.commandLog.unshift({
       id: randomUUID(),
@@ -589,6 +654,75 @@ export class VoiceController extends EventEmitter {
     });
     this.snapshot.commandLog = this.snapshot.commandLog.slice(0, 20);
     return status;
+  }
+
+  private beginPostProcessing(): PostProcessingOperation {
+    this.cancelPendingAction("A newer correction replaced the pending action.");
+    this.clearPostProcessingResetTimer();
+    const operation = {
+      id: randomUUID(),
+      controller: new AbortController(),
+    };
+    this.activePostProcessing = operation;
+    this.snapshot.postProcessing = true;
+    this.snapshot.postProcessingState = "correcting";
+    this.snapshot.postProcessingStartedAt = Date.now();
+    this.snapshot.error = null;
+    this.publish();
+    return operation;
+  }
+
+  private assertPostProcessingCurrent(operation: PostProcessingOperation): void {
+    if (!this.isPostProcessingCurrent(operation)) {
+      throw new PostEditCancelledError();
+    }
+  }
+
+  private isPostProcessingCurrent(operation: PostProcessingOperation): boolean {
+    return this.activePostProcessing?.id === operation.id &&
+      !operation.controller.signal.aborted;
+  }
+
+  private finishPostProcessing(
+    operation: PostProcessingOperation,
+    result: Exclude<PostProcessingState, "idle" | "correcting">,
+  ): void {
+    if (this.activePostProcessing?.id !== operation.id) return;
+    this.activePostProcessing = null;
+    this.snapshot.postProcessing = false;
+    this.snapshot.postProcessingState = result;
+    this.snapshot.postProcessingStartedAt = null;
+    this.publish();
+    this.schedulePostProcessingReset(
+      result,
+      result === "succeeded" ? 700 : 1_800,
+    );
+  }
+
+  private schedulePostProcessingReset(
+    expected: Exclude<PostProcessingState, "idle" | "correcting">,
+    milliseconds: number,
+  ): void {
+    this.clearPostProcessingResetTimer();
+    this.postProcessingResetTimer = setTimeout(() => {
+      this.postProcessingResetTimer = null;
+      if (
+        this.snapshot.postProcessing ||
+        this.snapshot.postProcessingState !== expected
+      ) {
+        return;
+      }
+      this.snapshot.postProcessingState = "idle";
+      this.publish();
+    }, milliseconds);
+    this.postProcessingResetTimer.unref();
+  }
+
+  private clearPostProcessingResetTimer(): void {
+    if (this.postProcessingResetTimer) {
+      clearTimeout(this.postProcessingResetTimer);
+      this.postProcessingResetTimer = null;
+    }
   }
 
   private upsertTranscript(entry: TranscriptEntry): void {
@@ -604,6 +738,10 @@ export class VoiceController extends EventEmitter {
   }
 
   private resetStreamingState(): void {
+    this.clearPostProcessingResetTimer();
+    this.snapshot.postProcessing = false;
+    this.snapshot.postProcessingState = "idle";
+    this.snapshot.postProcessingStartedAt = null;
     this.assembler.reset();
     this.deliveredTextByUtterance.clear();
     this.segmentCommandByUtterance.clear();
@@ -634,6 +772,7 @@ export class VoiceController extends EventEmitter {
   }
 
   private fail(error: unknown): void {
+    this.cancelPendingAction("Voice capture failed.");
     this.snapshot.phase = "error";
     this.snapshot.error = error instanceof Error ? error.message : "Voice Control stopped unexpectedly.";
     this.publish();

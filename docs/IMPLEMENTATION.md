@@ -22,13 +22,13 @@
 3. The onboarding microphone button calls `systemPreferences.askForMediaAccess` without creating an audio stream.
 4. The Accessibility step requests the embedded helper permission and offers a direct System Settings link plus status refresh.
 5. The Codex step checks the existing `~/.codex/auth.json` login without opening the microphone or launching Codex.
-6. After setup, microphone remains closed. A global `fn` event or the manual button changes the single main-process `CaptureState`; the renderer subscribes to that stream and performs only the requested microphone side effect. Release within 350 ms locks continuous mode; a later tap stops it. A longer hold stops on release. During capture, the AudioWorklet publishes its real RMS input envelope at roughly 20 fps to drive the overlay's ten 2–18 px bars; recording states have no looping CSS waveform.
+6. After setup, microphone remains closed. A global `fn` event or the manual button changes the single main-process `CaptureState`; the renderer subscribes to that stream and performs only the requested microphone side effect. Release within 350 ms locks continuous mode; the next Fn-down stops it immediately. A longer hold stops on release. During capture, the AudioWorklet publishes its real RMS input envelope at roughly 20 fps to drive the overlay's ten 2–18 px bars; recording states have no looping CSS waveform.
 7. Chromium opens the input stream and reports its actual sample rate. A bounded two-second PCM queue protects the first syllable while the WebSocket connects.
 8. The main process reads the existing Codex access token into a memory-only lease and returns a connection tuple only to the isolated preload.
 9. The preload opens dictation WSS through Chromium, sends `session.start`, and keeps the token protocol outside the page world.
 10. Only after `session.started` does the AudioWorklet connect to the capture source and send PCM directly to the preload transport.
 11. The negotiated `segment` stream inserts append-only stable text into the current target binding: the user's focused editor while the captured PID is foreground, or the editor pinned when that PID moved to the background. Server VAD keeps the microphone session open.
-12. `fn` up either locks continuous mode or closes capture according to the shared gesture state machine. When closing, the overlay changes to processing. A final event deduplicates and closes the utterance. Exact commands may fire from an undelivered stable segment or the final event and use the same frozen target. Before a Return command, the helper reads the currently bound field, a direct stateless Luna Max Responses request returns the corrected full text, and any changed result is selected and replaced before Return.
+12. `fn` up either locks continuous mode or closes a held capture according to the shared gesture state machine; Fn-down closes an already continuous capture. Closing hides the overlay immediately and aborts any pending command before renderer media teardown joins the serialized stream queue. A final event deduplicates and closes the utterance. Exact commands may fire from an undelivered stable segment or the final event and use the same frozen target. Before a Return command, the helper reads the currently bound field, a direct stateless Luna Max Responses request returns the corrected full text, and any changed result is selected and replaced before Return.
 
 ## Capture lifecycle
 
@@ -36,7 +36,7 @@ The Electron main process is the sole owner of desired capture state. `fn` gestu
 
 `idle → starting → active → stopping → idle`
 
-Failures pass through `stopping` while renderer-owned media and transport resources close, then settle in `error`. A retry creates a new session. Renderer lifecycle acknowledgements with an older session ID are ignored. The overlay, tray, controls, and microphone executor all subscribe to the same stream. Overlay load callbacks and delayed hides additionally require the exact current session and revision, so completion from one session cannot show or hide the capsule for another.
+Failures pass through `stopping` while renderer-owned media and transport resources close, then settle in `error`. A retry creates a new session. Renderer lifecycle acknowledgements with an older session ID are ignored. The overlay, tray, controls, microphone executor, and post-processing status all subscribe to the same authoritative streams. Overlay load callbacks and delayed hides additionally require the exact current session and revision, so completion from one session cannot show or hide the capsule for another.
 
 ## Background target binding
 
@@ -52,7 +52,7 @@ The API choices follow Apple's [`AXUIElementCreateApplication`](https://develope
 
 Return commands call `POST https://chatgpt.com/backend-api/codex/responses` directly with `gpt-5.6-luna`, `reasoning.effort: "max"`, `store: false`, and no thread, session, or previous-response identifier. The non-strict JSON schema requires only `correctedText`; unrelated fields are allowed and ignored. The English system prompt preserves the language, script, code-switching, meaning, wording, tone, and detail of the captured field while correcting likely ASR errors.
 
-The native helper reads the frozen element's `AXValue` but never writes `AXValue`. If the corrected text changed, it selects the full editable range with `AXSelectedTextRange`, writes through `AXSelectedText`, and then dispatches Return. While the model is running, the existing capsule shows `CORRECTING`. If post-edit fails, the existing Return behavior still sends the original text.
+The native helper reads the frozen element's `AXValue` but never writes `AXValue`. If the corrected text changed, it selects the full editable range with `AXSelectedTextRange`, writes through `AXSelectedText`, and then dispatches Return. While the model is running, the capsule shows elapsed time such as `CORRECTING 2.4S`; completion, ordinary failure, and timeout have separate states. The direct request shares an AbortSignal with the command and has a 12-second total deadline. Fn stop, manual stop, or the Escape shortcut aborts outside the serialized transcript queue and invalidates the operation identity, so a late response cannot replace text or dispatch Return. Ordinary non-timeout failures retain fail-open submission of the original text; cancellation and timeout are fail-closed and suppress Return.
 
 ## Permission sequence
 
@@ -73,4 +73,4 @@ Launch-at-login is optional and off by default. The packaged app writes a user-o
 
 ## Test boundary
 
-`pnpm test` covers protocol configuration, event validation, revision/sequence deduplication, exact command safety, cooldown, secret redaction, the minimal `correctedText` contract, and post-edit ordering. It does not touch media devices, call the post-edit endpoint, or post CGEvents. `pnpm build:native` compiles and signs the helper but does not launch it. `pnpm verify:signing` validates only packaged code signatures and designated requirements; it does not request TCC permissions.
+`pnpm test` covers protocol configuration, event validation, revision/sequence deduplication, exact command safety, cooldown, secret redaction, the minimal `correctedText` contract, post-edit ordering, cancellation preemption, stop-queue preemption, and timeout suppression of Return. It does not touch media devices, call the post-edit endpoint, or post CGEvents. `pnpm build:native` compiles and signs the helper but does not launch it. `pnpm verify:signing` validates only packaged code signatures and designated requirements; it does not request TCC permissions.

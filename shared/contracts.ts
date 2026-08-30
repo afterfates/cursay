@@ -22,6 +22,13 @@ export type MicrophonePermissionState =
   | "granted";
 export type OutputMode = "scratch" | "codex";
 export type ProviderMode = "codex-stream" | "local-whisper";
+export type PostProcessingState =
+  | "idle"
+  | "correcting"
+  | "succeeded"
+  | "failed"
+  | "timed-out"
+  | "cancelled";
 
 export interface HotkeyAction {
   type: "hotkey";
@@ -143,6 +150,8 @@ export interface VoiceSnapshot {
   helperVersion: string | null;
   fnMonitorAvailable: boolean;
   postProcessing: boolean;
+  postProcessingState: PostProcessingState;
+  postProcessingStartedAt: number | null;
 }
 
 export type RendererEvent =
@@ -260,5 +269,7 @@ export function createInitialSnapshot(settings: AppSettings = DEFAULT_SETTINGS):
     helperVersion: null,
     fnMonitorAvailable: false,
     postProcessing: false,
+    postProcessingState: "idle",
+    postProcessingStartedAt: null,
   };
 }

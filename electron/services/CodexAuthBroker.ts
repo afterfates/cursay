@@ -33,6 +33,7 @@ const CHATGPT_ACCOUNT_ID_CLAIM = "https://api.openai.com/auth.chatgpt_account_id
 const CHATGPT_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const POST_EDIT_MODEL = "gpt-5.6-luna";
+export const POST_EDIT_TIMEOUT_MS = 12_000;
 const POST_EDIT_SYSTEM_PROMPT = `You are a conservative multilingual ASR post-editor.
 
 Correct only likely speech-transcription errors using the full text as context.
@@ -55,6 +56,20 @@ export const POST_EDIT_OUTPUT_SCHEMA = {
   },
   required: ["correctedText"],
 } as const;
+
+export class PostEditCancelledError extends Error {
+  constructor(message = "Post-edit was cancelled.") {
+    super(message);
+    this.name = "PostEditCancelledError";
+  }
+}
+
+export class PostEditTimeoutError extends Error {
+  constructor() {
+    super(`Post-edit timed out after ${POST_EDIT_TIMEOUT_MS / 1_000} seconds.`);
+    this.name = "PostEditTimeoutError";
+  }
+}
 
 function escapeXml(value: string): string {
   return value
@@ -268,19 +283,34 @@ export class CodexAuthBroker extends EventEmitter {
     }
   }
 
-  async postEdit(text: string): Promise<string> {
+  async postEdit(text: string, signal?: AbortSignal): Promise<string> {
     if (!text) return text;
-    let response = await this.sendDirectPostEdit(text, false);
-    if (response.status === 401) {
-      await response.body?.cancel();
-      this.invalidate();
-      response = await this.sendDirectPostEdit(text, true);
+    const timeoutSignal = AbortSignal.timeout(POST_EDIT_TIMEOUT_MS);
+    const requestSignal = signal
+      ? AbortSignal.any([signal, timeoutSignal])
+      : timeoutSignal;
+    try {
+      requestSignal.throwIfAborted();
+      let response = await this.sendDirectPostEdit(text, false, requestSignal);
+      if (response.status === 401) {
+        await response.body?.cancel();
+        this.invalidate();
+        response = await this.sendDirectPostEdit(text, true, requestSignal);
+      }
+      const body = await response.text();
+      if (!response.ok) {
+        throw new Error(`Direct Responses post-edit failed with HTTP ${response.status}.`);
+      }
+      return parsePostEditSse(body);
+    } catch (error) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof PostEditCancelledError
+          ? signal.reason
+          : new PostEditCancelledError();
+      }
+      if (timeoutSignal.aborted) throw new PostEditTimeoutError();
+      throw error;
     }
-    const body = await response.text();
-    if (!response.ok) {
-      throw new Error(`Direct Responses post-edit failed with HTTP ${response.status}.`);
-    }
-    return parsePostEditSse(body);
   }
 
   invalidate(): void {
@@ -300,8 +330,13 @@ export class CodexAuthBroker extends EventEmitter {
     this.emit("state", state);
   }
 
-  private async sendDirectPostEdit(text: string, forceRefresh: boolean): Promise<Response> {
+  private async sendDirectPostEdit(
+    text: string,
+    forceRefresh: boolean,
+    signal: AbortSignal,
+  ): Promise<Response> {
     const token = await this.getToken(forceRefresh);
+    signal.throwIfAborted();
     const accountId = this.lease?.accountId ?? jwtAccountId(token);
     if (!accountId) throw new Error("Codex ChatGPT account ID is unavailable.");
     return fetch(CHATGPT_CODEX_RESPONSES_URL, {
@@ -313,7 +348,7 @@ export class CodexAuthBroker extends EventEmitter {
         Accept: "text/event-stream",
       },
       body: JSON.stringify(buildPostEditRequest(text)),
-      signal: AbortSignal.timeout(75_000),
+      signal,
     });
   }
 
