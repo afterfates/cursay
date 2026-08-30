@@ -396,6 +396,16 @@ function SystemView({ snapshot, setSnapshot }: { snapshot: VoiceSnapshot; setSna
             <b>{snapshot.settings.silenceDurationMs} MS</b>
           </label>
           <button
+            className={`login-toggle ${snapshot.settings.postEditEnabled ? "active" : ""}`}
+            onClick={() => void getVoiceApi().updateSettings({
+              postEditEnabled: !snapshot.settings.postEditEnabled,
+            }).then(setSnapshot)}
+          >
+            <span>POST-EDIT</span>
+            <strong>CONTEXT CORRECTION</strong>
+            <small>{snapshot.settings.postEditEnabled ? "ON / 12S DEADLINE" : "OFF / DIRECT RETURN"}</small>
+          </button>
+          <button
             className={`login-toggle ${snapshot.settings.launchAtLogin ? "active" : ""}`}
             onClick={() => void getVoiceApi().updateSettings({ launchAtLogin: !snapshot.settings.launchAtLogin }).then(setSnapshot)}
           >

@@ -571,7 +571,9 @@ export class VoiceController extends EventEmitter {
     let status: CommandLogEntry["status"] = "executed";
     const targets = this.sessionTargetBundleIds ?? command.targetBundleIds;
     const targetContextId = this.sessionTargetContextId ?? undefined;
-    const shouldPostEdit = command.action.key === "return" && Boolean(targetContextId);
+    const shouldPostEdit = this.snapshot.settings.postEditEnabled &&
+      command.action.key === "return" &&
+      Boolean(targetContextId);
     let postProcessing: PostProcessingOperation | null = null;
     let postProcessingResult: Exclude<PostProcessingState, "idle" | "correcting"> = "succeeded";
     let shouldExecute = true;

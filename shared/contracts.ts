@@ -55,6 +55,7 @@ export interface AppSettings {
   silenceDurationMs: number;
   persistTranscriptHistory: boolean;
   launchAtLogin: boolean;
+  postEditEnabled: boolean;
   onboardingComplete: boolean;
   onboardingStep: number;
   commands: CommandDefinition[];
@@ -198,6 +199,7 @@ export interface SettingsPatch {
   targetBundleIds?: string[];
   persistTranscriptHistory?: boolean;
   launchAtLogin?: boolean;
+  postEditEnabled?: boolean;
   onboardingComplete?: boolean;
   onboardingStep?: number;
 }
@@ -244,6 +246,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   silenceDurationMs: 500,
   persistTranscriptHistory: false,
   launchAtLogin: false,
+  postEditEnabled: false,
   onboardingComplete: false,
   onboardingStep: 0,
   commands: DEFAULT_COMMANDS,

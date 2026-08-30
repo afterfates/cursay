@@ -69,6 +69,7 @@ function parseSettings(value: unknown): AppSettings {
     ),
     persistTranscriptHistory: input.persistTranscriptHistory === true,
     launchAtLogin: input.launchAtLogin === true,
+    postEditEnabled: input.postEditEnabled === true,
     onboardingComplete: input.onboardingComplete === true,
     onboardingStep: Math.max(0, Math.min(4, Math.round(Number(input.onboardingStep) || 0))),
     commands: commands.length > 0 ? commands : defaults.commands,

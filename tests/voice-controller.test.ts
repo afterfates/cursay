@@ -18,6 +18,7 @@ class FakeSettingsStore {
   private settings: AppSettings = {
     ...structuredClone(DEFAULT_SETTINGS),
     onboardingComplete: true,
+    postEditEnabled: true,
     commands: [{
       ...structuredClone(DEFAULT_SETTINGS.commands[0]),
       phrases: ["enter", "엔터"],
@@ -135,6 +136,30 @@ async function createController(): Promise<{
 }
 
 describe("VoiceController segment commands", () => {
+  it("sends Return directly when context correction is disabled", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: false });
+    actions.readValue = "보정하지 않을 입력";
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-direct-return",
+      revision: 1,
+      text: "엔터",
+    });
+
+    expect(auth.postEdited).toEqual([]);
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.events).toEqual(["execute:codex-send"]);
+    expect(controller.getSnapshot()).toMatchObject({
+      postProcessing: false,
+      postProcessingState: "idle",
+      settings: { postEditEnabled: false },
+    });
+  });
+
   it("post-edits the captured field before pressing Return", async () => {
     const { controller, actions, auth } = await createController();
     actions.readValue = "Typeless를 쓰는데 타임리스 입력이 멈췄어";
