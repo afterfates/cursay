@@ -3,7 +3,7 @@ import Cocoa
 import Foundation
 import Network
 
-private let helperVersion = "0.5.3"
+private let helperVersion = "0.5.4"
 private let maximumRequestAgeMs: Double = 5_000
 private var functionKeyMonitorAvailable = false
 private let excludedBundleIds = Set([
@@ -269,12 +269,18 @@ private func postHotkey(key: String, modifiers: [String], toPid pid: pid_t? = ni
     return true
 }
 
+private struct EditableElementRefresh {
+    let element: AXUIElement
+    let value: String?
+}
+
 private final class CapturedTarget {
     let id = UUID().uuidString.lowercased()
     let bundleId: String
     let pid: pid_t
     private let applicationElement: AXUIElement
     private var editableElement: AXUIElement
+    private var pendingElementRefresh: EditableElementRefresh?
 
     init(bundleId: String, pid: pid_t, element: AXUIElement) {
         self.bundleId = bundleId
@@ -285,11 +291,86 @@ private final class CapturedTarget {
         _ = AXUIElementSetMessagingTimeout(editableElement, 0.8)
     }
 
+    private func adopt(_ element: AXUIElement) {
+        _ = AXUIElementSetMessagingTimeout(element, 0.8)
+        editableElement = element
+    }
+
+    private func refreshElementAfterAction(attempts: Int) -> AXUIElement? {
+        guard let baseline = pendingElementRefresh else { return nil }
+        var latestCandidate: AXUIElement?
+
+        for attempt in 0..<attempts {
+            if let candidate = focusedEditableElement(
+                in: applicationElement,
+                expectedPid: pid
+            ) {
+                latestCandidate = candidate
+                let elementChanged = !CFEqual(candidate, baseline.element)
+                let valueChanged: Bool
+                if let previousValue = baseline.value,
+                   let currentValue = editableTextValue(candidate) {
+                    valueChanged = currentValue != previousValue
+                } else {
+                    valueChanged = false
+                }
+
+                if elementChanged || valueChanged {
+                    adopt(candidate)
+                    pendingElementRefresh = nil
+                    return candidate
+                }
+            }
+            if attempt + 1 < attempts {
+                usleep(5_000)
+            }
+        }
+
+        // Keep the refresh pending until a later insertion succeeds. Returning
+        // the app's latest focused editor still lets editors that reuse the same
+        // AX node accept text without waiting for an identity/value transition.
+        if let latestCandidate {
+            adopt(latestCandidate)
+            return latestCandidate
+        }
+        return nil
+    }
+
+    func prepareForHotkey(_ key: String, element: AXUIElement) {
+        guard key == "return" else { return }
+        let value = editableTextValue(element)
+        // Return on an already empty editor cannot submit/remount it.
+        guard value?.isEmpty != true else { return }
+        pendingElementRefresh = EditableElementRefresh(element: element, value: value)
+    }
+
+    func cancelPreparedHotkey(_ key: String) {
+        guard key == "return" else { return }
+        pendingElementRefresh = nil
+    }
+
+    func hotkeyDidDispatch(_ key: String) {
+        guard key == "return", pendingElementRefresh != nil else { return }
+        // The helper response is a barrier in VoiceController's serial event
+        // queue. Give Electron/Chromium time to clear or replace the submitted
+        // composer before any immediately following transcript is delivered.
+        _ = refreshElementAfterAction(attempts: 40)
+    }
+
+    func didInsertText(into element: AXUIElement) {
+        adopt(element)
+        pendingElementRefresh = nil
+    }
+
     func resolveElement() -> AXUIElement? {
         guard let running = NSRunningApplication(processIdentifier: pid),
               !running.isTerminated,
               running.bundleIdentifier == bundleId else {
             return nil
+        }
+        if pendingElementRefresh != nil,
+           let replacement = refreshElementAfterAction(attempts: 20) {
+            return replacement
         }
         if isEditableElement(editableElement, expectedPid: pid) {
             return editableElement
@@ -300,8 +381,7 @@ private final class CapturedTarget {
         ) else {
             return nil
         }
-        _ = AXUIElementSetMessagingTimeout(replacement, 0.8)
-        editableElement = replacement
+        adopt(replacement)
         return replacement
     }
 }
@@ -380,7 +460,9 @@ private func insertTextIntoCapturedTarget(
     element: AXUIElement
 ) -> Bool {
     guard let backgroundPid = dispatchPid(for: target) else {
-        return postUnicode(text)
+        let inserted = postUnicode(text)
+        if inserted { target.didInsertText(into: element) }
+        return inserted
     }
 
     // Chromium maps AXSelectedText writes to kReplaceSelectedText, preserving
@@ -394,12 +476,15 @@ private func insertTextIntoCapturedTarget(
         element: element,
         previousValue: previousValue
     ) {
+        target.didInsertText(into: element)
         return true
     }
 
     guard postUnicode(text, toPid: backgroundPid) else { return false }
-    guard let previousValue else { return true }
-    return waitForTextValueChange(from: previousValue, element: element)
+    let inserted = previousValue == nil ||
+        waitForTextValueChange(from: previousValue!, element: element)
+    if inserted { target.didInsertText(into: element) }
+    return inserted
 }
 
 private func handle(_ request: Request) -> Response {
@@ -477,14 +562,19 @@ private func handle(_ request: Request) -> Response {
                 return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
             }
             guard let target = resolved.target,
-                  resolved.element != nil,
-                  postHotkey(
-                    key: key,
-                    modifiers: request.modifiers ?? [],
-                    toPid: dispatchPid(for: target)
-                  ) else {
+                  let element = resolved.element else {
                 return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey dispatch failed.")
             }
+            target.prepareForHotkey(key, element: element)
+            guard postHotkey(
+                key: key,
+                modifiers: request.modifiers ?? [],
+                toPid: dispatchPid(for: target)
+            ) else {
+                target.cancelPreparedHotkey(key)
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey dispatch failed.")
+            }
+            target.hotkeyDidDispatch(key)
             return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
         }
         if let error = validateForegroundTarget(request.targetBundleIds) {

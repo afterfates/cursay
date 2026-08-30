@@ -43,6 +43,7 @@ export class VoiceController extends EventEmitter {
   private readonly segmentCommandByUtterance = new Map<string, {
     commandId: string;
     consumeTranscript: boolean;
+    consumedThroughText: string;
     status: CommandLogEntry["status"];
   }>();
   private sessionTargetBundleIds: string[] | null = null;
@@ -313,6 +314,7 @@ export class VoiceController extends EventEmitter {
       this.segmentCommandByUtterance.set(segment.utteranceId, {
         commandId: matched.command.id,
         consumeTranscript: matched.command.consumeTranscript,
+        consumedThroughText: segment.text,
         status,
       });
       this.upsertTranscript({
@@ -342,7 +344,16 @@ export class VoiceController extends EventEmitter {
       return;
     }
 
-    const route = await this.commitTranscript(segment, false);
+    const priorCommand = this.segmentCommandByUtterance.get(segment.utteranceId);
+    const isFirstContinuationAfterConsumedCommand =
+      priorCommand?.consumeTranscript === true &&
+      previous === priorCommand.consumedThroughText;
+    const route = await this.commitTranscript(
+      segment,
+      false,
+      true,
+      isFirstContinuationAfterConsumedCommand,
+    );
     this.upsertTranscript({
       id: randomUUID(),
       utteranceId: segment.utteranceId,
@@ -360,23 +371,40 @@ export class VoiceController extends EventEmitter {
       this.segmentCommandByUtterance.delete(final.utteranceId);
       const previous = this.deliveredTextByUtterance.get(final.utteranceId) ?? "";
       const remainder = appendOnlyDifference(previous, final.text);
-      const hasRemainder = typeof remainder === "string" && remainder.trim().length > 0;
-      const route: TranscriptEntry["route"] = remainder === ""
-        ? segmentCommand.status === "executed" ? "command" : "blocked"
-        : await this.commitTranscript(
-            final,
-            true,
-            !segmentCommand.consumeTranscript,
-          );
+      const deliveredContinuation = appendOnlyDifference(
+        segmentCommand.consumedThroughText,
+        previous,
+      );
+      const hasDeliveredContinuation =
+        typeof deliveredContinuation === "string" &&
+        deliveredContinuation.trim().length > 0;
+      const hasFinalRemainder =
+        typeof remainder === "string" && remainder.trim().length > 0;
+      const hasContinuation = hasDeliveredContinuation || hasFinalRemainder;
+      let route: TranscriptEntry["route"];
+      if (remainder === "" && !hasDeliveredContinuation) {
+        route = segmentCommand.status === "executed" ? "command" : "blocked";
+      } else {
+        route = await this.commitTranscript(
+          final,
+          true,
+          !segmentCommand.consumeTranscript || hasDeliveredContinuation,
+          segmentCommand.consumeTranscript && !hasDeliveredContinuation,
+        );
+      }
+      const fullContinuation = appendOnlyDifference(
+        segmentCommand.consumedThroughText,
+        final.text,
+      );
       this.upsertTranscript({
         id: randomUUID(),
         utteranceId: final.utteranceId,
         text: segmentCommand.consumeTranscript
-          ? remainder?.trim() ?? ""
+          ? fullContinuation?.trim() ?? remainder?.trim() ?? ""
           : final.text,
         createdAt: Date.now(),
         stage: "final",
-        route: hasRemainder
+        route: hasContinuation
           ? route
           : segmentCommand.status === "executed"
             ? "command"
@@ -432,6 +460,7 @@ export class VoiceController extends EventEmitter {
     update: TranscriptUpdate,
     final: boolean,
     terminateDivergentFinal = true,
+    trimConsumedCommandBoundary = false,
   ): Promise<TranscriptEntry["route"]> {
     const previous = this.deliveredTextByUtterance.get(update.utteranceId) ?? "";
     const difference = appendOnlyDifference(previous, update.text);
@@ -472,8 +501,14 @@ export class VoiceController extends EventEmitter {
       }
       return "blocked";
     }
-    const payload = `${difference}${final ? " " : ""}`;
-    if (!payload) return "inserted";
+    const appendable = trimConsumedCommandBoundary
+      ? difference.replace(/^\s+/u, "")
+      : difference;
+    const payload = `${appendable}${final ? " " : ""}`;
+    if (!payload) {
+      this.deliveredTextByUtterance.set(update.utteranceId, update.text);
+      return "inserted";
+    }
     try {
       const targets = this.sessionTargetBundleIds ?? this.snapshot.settings.targetBundleIds;
       await this.actionBridge.insertText(
