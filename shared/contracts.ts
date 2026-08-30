@@ -63,10 +63,32 @@ export interface TranscriptEntry {
   commandId?: string;
 }
 
+export type TargetBindingState =
+  | "none"
+  | "foreground"
+  | "background"
+  | "rebinding"
+  | "invalid";
+
+export type TargetBindingInvalidReason =
+  | "process-terminated"
+  | "input-unavailable"
+  | null;
+
 export interface PushToTalkEvent {
   state: "down" | "up";
   targetBundleId: string | null;
   targetContextId: string | null;
+  targetDisplayName?: string | null;
+  targetBundlePath?: string | null;
+  targetBinding?: TargetBindingState;
+  timestampMs: number;
+}
+
+export interface TargetBindingEvent {
+  targetContextId: string;
+  binding: Exclude<TargetBindingState, "none">;
+  reason: TargetBindingInvalidReason;
   timestampMs: number;
 }
 
@@ -80,6 +102,10 @@ export interface CaptureState {
   mode: CaptureMode;
   targetBundleId: string | null;
   targetContextId: string | null;
+  targetDisplayName: string | null;
+  targetIconDataUrl: string | null;
+  targetBinding: TargetBindingState;
+  targetBindingReason: TargetBindingInvalidReason;
   error: string | null;
 }
 

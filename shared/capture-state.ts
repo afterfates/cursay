@@ -4,6 +4,7 @@ import type {
   CaptureRequest,
   CaptureState,
   PushToTalkEvent,
+  TargetBindingEvent,
 } from "./contracts.js";
 import {
   createFnGestureState,
@@ -24,6 +25,10 @@ export function createInitialCaptureState(): CaptureState {
     mode: null,
     targetBundleId: null,
     targetContextId: null,
+    targetDisplayName: null,
+    targetIconDataUrl: null,
+    targetBinding: "none",
+    targetBindingReason: null,
     error: null,
   };
 }
@@ -53,7 +58,7 @@ export class CaptureStateMachine {
         this.fnGesture = createFnGestureState();
         return this.unchanged();
       }
-      return this.begin("fn-hold", event.targetBundleId, event.targetContextId);
+      return this.begin("fn-hold", event);
     }
 
     if (
@@ -78,7 +83,7 @@ export class CaptureStateMachine {
     if (action === "start") {
       if (!this.canStart()) return this.unchanged();
       this.fnGesture = createFnGestureState();
-      return this.begin("manual", null, null);
+      return this.begin("manual", null);
     }
 
     this.fnGesture = createFnGestureState();
@@ -88,6 +93,10 @@ export class CaptureStateMachine {
         mode: null,
         targetBundleId: null,
         targetContextId: null,
+        targetDisplayName: null,
+        targetIconDataUrl: null,
+        targetBinding: "none",
+        targetBindingReason: null,
         error: null,
       });
     }
@@ -116,7 +125,6 @@ export class CaptureStateMachine {
           return this.commit({
             phase: "error",
             mode: null,
-            targetBundleId: null,
             targetContextId: null,
           });
         }
@@ -125,6 +133,10 @@ export class CaptureStateMachine {
           mode: null,
           targetBundleId: null,
           targetContextId: null,
+          targetDisplayName: null,
+          targetIconDataUrl: null,
+          targetBinding: "none",
+          targetBindingReason: null,
           error: null,
         });
       case "error":
@@ -159,15 +171,41 @@ export class CaptureStateMachine {
     });
   }
 
+  acceptTargetBinding(event: TargetBindingEvent): CaptureTransition {
+    if (
+      !this.state.targetContextId ||
+      event.targetContextId !== this.state.targetContextId ||
+      (this.state.phase !== "starting" && this.state.phase !== "active")
+    ) {
+      return this.unchanged();
+    }
+    return this.commit({
+      targetBinding: event.binding,
+      targetBindingReason: event.binding === "invalid" ? event.reason : null,
+    });
+  }
+
+  setTargetIcon(targetContextId: string, dataUrl: string): CaptureTransition {
+    if (
+      targetContextId !== this.state.targetContextId ||
+      !dataUrl.startsWith("data:image/png;base64,") ||
+      dataUrl.length > 200_000
+    ) {
+      return this.unchanged();
+    }
+    return this.commit({ targetIconDataUrl: dataUrl });
+  }
+
   private canStart(): boolean {
     return this.state.phase === "idle" || this.state.phase === "error";
   }
 
   private begin(
     mode: Exclude<CaptureMode, null>,
-    targetBundleId: string | null,
-    targetContextId: string | null,
+    event: PushToTalkEvent | null,
   ): CaptureTransition {
+    const targetBundleId = event?.targetBundleId ?? null;
+    const targetContextId = event?.targetContextId ?? null;
     this.state = {
       sessionId: this.state.sessionId + 1,
       revision: this.state.revision + 1,
@@ -175,6 +213,14 @@ export class CaptureStateMachine {
       mode,
       targetBundleId,
       targetContextId,
+      targetDisplayName: targetContextId
+        ? event?.targetDisplayName?.trim().slice(0, 120) || targetBundleId
+        : null,
+      targetIconDataUrl: null,
+      targetBinding: targetContextId
+        ? event?.targetBinding === "background" ? "background" : "foreground"
+        : "none",
+      targetBindingReason: null,
       error: null,
     };
     return { state: this.getState(), changed: true };
@@ -194,6 +240,10 @@ export class CaptureStateMachine {
       next.mode !== this.state.mode ||
       next.targetBundleId !== this.state.targetBundleId ||
       next.targetContextId !== this.state.targetContextId ||
+      next.targetDisplayName !== this.state.targetDisplayName ||
+      next.targetIconDataUrl !== this.state.targetIconDataUrl ||
+      next.targetBinding !== this.state.targetBinding ||
+      next.targetBindingReason !== this.state.targetBindingReason ||
       next.error !== this.state.error;
     if (!changed) return this.unchanged();
     this.state = { ...next, revision: this.state.revision + 1 };

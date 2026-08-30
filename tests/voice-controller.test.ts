@@ -176,6 +176,73 @@ describe("VoiceController segment commands", () => {
     expect(actions.executed).toEqual(["codex-send"]);
     expect(actions.inserted).toEqual(["여기까지"]);
   });
+
+  it("continues inserting speech from the same utterance after a consumed command", async () => {
+    const { controller, actions } = await createController();
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-command-continuation",
+      revision: 1,
+      text: "엔터",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 2,
+      utterance_id: "utterance-command-continuation",
+      revision: 2,
+      text: "엔터 계속 말한다",
+    });
+
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.inserted).toEqual(["계속 말한다"]);
+
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 3,
+      utterance_id: "utterance-command-continuation",
+      revision: 2,
+      text: "엔터 계속 말한다",
+    });
+
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.inserted).toEqual(["계속 말한다", " "]);
+    expect(controller.getSnapshot().transcripts[0]).toMatchObject({
+      text: "계속 말한다",
+      route: "inserted",
+      commandId: "codex-send",
+    });
+  });
+
+  it("continues inserting when speech resumes as a new utterance after a command", async () => {
+    const { controller, actions } = await createController();
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-command",
+      revision: 1,
+      text: "엔터",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 2,
+      utterance_id: "utterance-command",
+      revision: 1,
+      text: "엔터",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 3,
+      utterance_id: "utterance-after-command",
+      revision: 1,
+      text: "새 입력도 계속된다",
+    });
+
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.inserted).toEqual(["새 입력도 계속된다"]);
+  });
 });
 
 describe("VoiceController streaming revisions", () => {

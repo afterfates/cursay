@@ -4,6 +4,7 @@ import type {
   CaptureRequest,
   CaptureState,
   PushToTalkEvent,
+  TargetBindingEvent,
 } from "../../shared/contracts.js";
 import {
   CaptureStateMachine,
@@ -31,6 +32,14 @@ export class CaptureCoordinator extends EventEmitter {
 
   fail(error: string): CaptureState {
     return this.publish(this.machine.fail(error));
+  }
+
+  acceptTargetBinding(event: TargetBindingEvent): CaptureState {
+    return this.publish(this.machine.acceptTargetBinding(event));
+  }
+
+  setTargetIcon(targetContextId: string, dataUrl: string): CaptureState {
+    return this.publish(this.machine.setTargetIcon(targetContextId, dataUrl));
   }
 
   private publish(transition: CaptureTransition): CaptureState {

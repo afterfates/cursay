@@ -7,6 +7,9 @@ import type {
   AccessibilityState,
   CommandDefinition,
   PushToTalkEvent,
+  TargetBindingEvent,
+  TargetBindingInvalidReason,
+  TargetBindingState,
 } from "../../shared/contracts.js";
 
 interface HelperResponse {
@@ -18,13 +21,26 @@ interface HelperResponse {
   error?: string;
 }
 
-interface HelperBridgeEvent {
+interface HelperFunctionKeyEvent {
   type: "functionKey";
   state: "down" | "up";
   targetBundleId?: string | null;
   targetContextId?: string | null;
+  targetDisplayName?: string | null;
+  targetBundlePath?: string | null;
+  targetBinding?: TargetBindingState;
   timestampMs: number;
 }
+
+interface HelperTargetBindingEvent {
+  type: "targetBinding";
+  targetContextId?: string | null;
+  binding?: TargetBindingState;
+  reason?: TargetBindingInvalidReason;
+  timestampMs: number;
+}
+
+type HelperBridgeEvent = HelperFunctionKeyEvent | HelperTargetBindingEvent;
 
 const TARGET_CONTEXT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -33,11 +49,12 @@ export function parsePushToTalkBridgeEvent(
   now = Date.now(),
 ): PushToTalkEvent | null {
   if (!value || typeof value !== "object") return null;
-  const event = value as Partial<HelperBridgeEvent>;
+  const event = value as Partial<HelperFunctionKeyEvent>;
   if (
     event.type !== "functionKey" ||
     (event.state !== "down" && event.state !== "up") ||
     typeof event.timestampMs !== "number" ||
+    !Number.isFinite(event.timestampMs) ||
     Math.abs(now - event.timestampMs) > 5_000
   ) {
     return null;
@@ -50,6 +67,25 @@ export function parsePushToTalkBridgeEvent(
   ) {
     return null;
   }
+  const displayName = typeof event.targetDisplayName === "string"
+    ? event.targetDisplayName.trim().slice(0, 120)
+    : null;
+  if (displayName && /[\u0000-\u001f\u007f]/u.test(displayName)) return null;
+  const bundlePath = typeof event.targetBundlePath === "string"
+    ? event.targetBundlePath
+    : null;
+  if (
+    bundlePath &&
+    (!bundlePath.startsWith("/") ||
+      bundlePath.length > 4_096 ||
+      bundlePath.includes("\0") ||
+      !bundlePath.endsWith(".app"))
+  ) {
+    return null;
+  }
+  const binding: TargetBindingState = event.targetContextId
+    ? event.targetBinding === "background" ? "background" : "foreground"
+    : "none";
   return {
     state: event.state,
     targetBundleId: typeof event.targetBundleId === "string"
@@ -58,6 +94,45 @@ export function parsePushToTalkBridgeEvent(
     targetContextId: typeof event.targetContextId === "string"
       ? event.targetContextId.toLowerCase()
       : null,
+    targetDisplayName: displayName,
+    targetBundlePath: bundlePath,
+    targetBinding: binding,
+    timestampMs: event.timestampMs,
+  };
+}
+
+export function parseTargetBindingBridgeEvent(
+  value: unknown,
+  now = Date.now(),
+): TargetBindingEvent | null {
+  if (!value || typeof value !== "object") return null;
+  const event = value as Partial<HelperTargetBindingEvent>;
+  const bindings: TargetBindingEvent["binding"][] = [
+    "foreground",
+    "background",
+    "rebinding",
+    "invalid",
+  ];
+  if (
+    event.type !== "targetBinding" ||
+    typeof event.targetContextId !== "string" ||
+    !TARGET_CONTEXT_PATTERN.test(event.targetContextId) ||
+    !bindings.includes(event.binding as TargetBindingEvent["binding"]) ||
+    typeof event.timestampMs !== "number" ||
+    !Number.isFinite(event.timestampMs) ||
+    Math.abs(now - event.timestampMs) > 5_000
+  ) {
+    return null;
+  }
+  const reason = event.reason === "process-terminated" ||
+      event.reason === "input-unavailable"
+    ? event.reason
+    : null;
+  if (event.binding === "invalid" && reason === null) return null;
+  return {
+    targetContextId: event.targetContextId.toLowerCase(),
+    binding: event.binding as TargetBindingEvent["binding"],
+    reason: event.binding === "invalid" ? reason : null,
     timestampMs: event.timestampMs,
   };
 }
@@ -303,6 +378,11 @@ export class ActionBridge extends EventEmitter {
         const event = parsePushToTalkBridgeEvent(message);
         if (event) {
           this.emit("push-to-talk", event);
+          continue;
+        }
+        const targetBinding = parseTargetBindingBridgeEvent(message);
+        if (targetBinding) {
+          this.emit("target-binding", targetBinding);
           continue;
         }
         if (!("id" in message) || typeof message.id !== "string" || !("ok" in message)) {
