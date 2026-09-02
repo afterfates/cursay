@@ -1,5 +1,6 @@
 import { ipcRenderer } from "electron";
 import type {
+  CaptureTargetMode,
   DictationPrepareRequest,
   DictationPrepareResult,
   DictationTransportFailureCode,
@@ -59,6 +60,7 @@ export class RendererDictationTransport {
   private socket: WebSocket | null = null;
   private generation = 0;
   private sampleRate = 48_000;
+  private targetMode: CaptureTargetMode = "configured";
   private targetBundleId: string | undefined;
   private targetContextId: string | undefined;
   private sessionStarted = false;
@@ -79,6 +81,7 @@ export class RendererDictationTransport {
         return ipcRenderer.invoke("voice:get-snapshot") as Promise<VoiceSnapshot>;
       }
       this.sampleRate = request.sampleRate;
+      this.targetMode = request.targetMode ?? "configured";
       this.targetBundleId = request.targetBundleId;
       this.targetContextId = request.targetContextId;
       this.stopping = false;
@@ -103,6 +106,7 @@ export class RendererDictationTransport {
       this.clearRollover();
       await this.closeCurrent(true);
       this.clearPendingFrames();
+      this.targetMode = "configured";
       this.targetBundleId = undefined;
       this.targetContextId = undefined;
       const snapshot = await ipcRenderer.invoke("voice:stop") as VoiceSnapshot;
@@ -149,6 +153,7 @@ export class RendererDictationTransport {
   private async openSession(forceRefresh: boolean, rollover: boolean): Promise<VoiceSnapshot> {
     const request: DictationPrepareRequest = {
       sampleRate: this.sampleRate,
+      targetMode: this.targetMode,
       targetBundleId: this.targetBundleId,
       targetContextId: this.targetContextId,
       forceRefresh,

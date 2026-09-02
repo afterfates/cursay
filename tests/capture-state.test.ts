@@ -6,6 +6,7 @@ describe("CaptureStateMachine", () => {
     const machine = new CaptureStateMachine();
     const started = machine.handlePushToTalk({
       state: "down",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "target-1",
       timestampMs: 1_000,
@@ -14,6 +15,7 @@ describe("CaptureStateMachine", () => {
       sessionId: 1,
       phase: "starting",
       mode: "fn-hold",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "target-1",
     });
@@ -21,6 +23,7 @@ describe("CaptureStateMachine", () => {
     machine.acceptLifecycle({ sessionId: 1, status: "active" });
     const locked = machine.handlePushToTalk({
       state: "up",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "target-1",
       timestampMs: 1_100,
@@ -29,12 +32,14 @@ describe("CaptureStateMachine", () => {
 
     machine.handlePushToTalk({
       state: "down",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "target-1",
       timestampMs: 2_000,
     });
     const stopping = machine.handlePushToTalk({
       state: "up",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "target-1",
       timestampMs: 2_080,
@@ -58,12 +63,14 @@ describe("CaptureStateMachine", () => {
     const machine = new CaptureStateMachine();
     machine.handlePushToTalk({
       state: "down",
+      targetMode: "live",
       targetBundleId: null,
       targetContextId: null,
       timestampMs: 1_000,
     });
     const stopping = machine.handlePushToTalk({
       state: "up",
+      targetMode: "live",
       targetBundleId: null,
       targetContextId: null,
       timestampMs: 1_800,
@@ -77,14 +84,15 @@ describe("CaptureStateMachine", () => {
 
   it("resets Fn ownership when manual stop is requested", () => {
     const machine = new CaptureStateMachine();
-    machine.handlePushToTalk({ state: "down", targetBundleId: null, targetContextId: null, timestampMs: 1_000 });
-    machine.handlePushToTalk({ state: "up", targetBundleId: null, targetContextId: null, timestampMs: 1_100 });
+    machine.handlePushToTalk({ state: "down", targetMode: "live", targetBundleId: null, targetContextId: null, timestampMs: 1_000 });
+    machine.handlePushToTalk({ state: "up", targetMode: "live", targetBundleId: null, targetContextId: null, timestampMs: 1_100 });
     const stopping = machine.request("stop");
     expect(stopping.state.phase).toBe("stopping");
     machine.acceptLifecycle({ sessionId: 1, status: "stopped" });
 
     const strayRelease = machine.handlePushToTalk({
       state: "up",
+      targetMode: "live",
       targetBundleId: null,
       targetContextId: null,
       timestampMs: 2_000,
@@ -114,6 +122,7 @@ describe("CaptureStateMachine", () => {
     expect(recovering.state).toMatchObject({
       phase: "stopping",
       mode: "manual",
+      targetMode: "configured",
       error: "transport failed",
     });
     const refusedRestart = machine.request("start");

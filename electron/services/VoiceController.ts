@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type {
   AccessibilityState,
+  CaptureTargetMode,
   CommandDefinition,
   CommandLogEntry,
   DictationPrepareRequest,
@@ -48,6 +49,7 @@ export class VoiceController extends EventEmitter {
   }>();
   private sessionTargetBundleIds: string[] | null = null;
   private sessionTargetContextId: string | null = null;
+  private sessionTargetMode: CaptureTargetMode = "configured";
   private operation: Promise<void> = Promise.resolve();
 
   constructor(
@@ -89,29 +91,33 @@ export class VoiceController extends EventEmitter {
         this.snapshot.phase !== "disabled" &&
         this.snapshot.phase !== "error"
       ) {
-        throw new Error("Voice Control is already active.");
+        throw new Error("Cursay is already active.");
       }
       if (
         request.rollover &&
         (this.snapshot.phase === "disabled" || this.snapshot.phase === "closing")
       ) {
-        throw new Error("Voice Control cannot roll over an inactive session.");
+        throw new Error("Cursay cannot roll over an inactive session.");
       }
       if (this.snapshot.settings.provider === "local-whisper") {
         throw new Error("Local Whisper runtime is not installed yet. Select CODEX STREAM.");
       }
-      this.snapshot.phase = "connecting";
-      this.snapshot.error = null;
-      if (!retrying) {
-        if (!request.rollover) this.resetStreamingState();
-        if (!request.rollover) {
-          this.setSessionTarget(request.targetBundleId, request.targetContextId);
-        }
-        this.snapshot.sessionStartedAt = null;
-        if (request.rollover) this.snapshot.reconnectCount += 1;
-      }
-      this.publish();
       try {
+        this.snapshot.phase = "connecting";
+        this.snapshot.error = null;
+        if (!retrying) {
+          if (!request.rollover) this.resetStreamingState();
+          if (!request.rollover) {
+            this.setSessionTarget(
+              request.targetMode ?? "configured",
+              request.targetBundleId,
+              request.targetContextId,
+            );
+          }
+          this.snapshot.sessionStartedAt = null;
+          if (request.rollover) this.snapshot.reconnectCount += 1;
+        }
+        this.publish();
         const token = await this.authBroker.getToken(request.forceRefresh);
         result = {
           connection: {
@@ -324,6 +330,7 @@ export class VoiceController extends EventEmitter {
         createdAt: Date.now(),
         stage: "segment",
         route: status === "executed" ? "command" : "blocked",
+        targetMode: this.sessionTargetMode,
         commandId: matched.command.id,
       });
       return;
@@ -340,6 +347,7 @@ export class VoiceController extends EventEmitter {
         createdAt: Date.now(),
         stage: "segment",
         route: "preview",
+        targetMode: this.sessionTargetMode,
       });
       return;
     }
@@ -361,6 +369,7 @@ export class VoiceController extends EventEmitter {
       createdAt: Date.now(),
       stage: "segment",
       route,
+      targetMode: this.sessionTargetMode,
     });
   }
 
@@ -409,6 +418,7 @@ export class VoiceController extends EventEmitter {
           : segmentCommand.status === "executed"
             ? "command"
             : "blocked",
+        targetMode: this.sessionTargetMode,
         commandId: segmentCommand.commandId,
       });
       return;
@@ -427,6 +437,7 @@ export class VoiceController extends EventEmitter {
           createdAt: Date.now(),
           stage: "final",
           route: route === "inserted" ? "blocked" : route,
+          targetMode: this.sessionTargetMode,
           commandId: matched.command.id,
         });
         return;
@@ -439,6 +450,7 @@ export class VoiceController extends EventEmitter {
         createdAt: Date.now(),
         stage: "final",
         route: status === "executed" ? "command" : "blocked",
+        targetMode: this.sessionTargetMode,
         commandId: matched.command.id,
       });
       if (!matched.command.consumeTranscript) await this.commitTranscript(final, true);
@@ -453,6 +465,7 @@ export class VoiceController extends EventEmitter {
       createdAt: Date.now(),
       stage: "final",
       route,
+      targetMode: this.sessionTargetMode,
     });
   }
 
@@ -465,7 +478,11 @@ export class VoiceController extends EventEmitter {
     const previous = this.deliveredTextByUtterance.get(update.utteranceId) ?? "";
     const difference = appendOnlyDifference(previous, update.text);
 
-    if (this.snapshot.settings.outputMode === "scratch" && !this.sessionTargetBundleIds) {
+    if (
+      this.sessionTargetMode === "configured" &&
+      this.snapshot.settings.outputMode === "scratch" &&
+      !this.sessionTargetBundleIds
+    ) {
       if (difference === null) {
         if (previous && this.snapshot.scratchText.endsWith(previous)) {
           this.snapshot.scratchText = `${this.snapshot.scratchText.slice(0, -previous.length)}${update.text}`;
@@ -489,11 +506,12 @@ export class VoiceController extends EventEmitter {
       this.deliveredTextByUtterance.set(update.utteranceId, update.text);
       if (final && terminateDivergentFinal) {
         try {
-          const targets = this.sessionTargetBundleIds ?? this.snapshot.settings.targetBundleIds;
+          const targets = this.resolveTargetBundleIds(this.snapshot.settings.targetBundleIds);
           await this.actionBridge.insertText(
             " ",
             targets,
             this.sessionTargetContextId ?? undefined,
+            this.sessionTargetMode,
           );
         } catch {
           // The transcript remains marked blocked; never retry destructively.
@@ -510,11 +528,12 @@ export class VoiceController extends EventEmitter {
       return "inserted";
     }
     try {
-      const targets = this.sessionTargetBundleIds ?? this.snapshot.settings.targetBundleIds;
+      const targets = this.resolveTargetBundleIds(this.snapshot.settings.targetBundleIds);
       await this.actionBridge.insertText(
         payload,
         targets,
         this.sessionTargetContextId ?? undefined,
+        this.sessionTargetMode,
       );
       this.deliveredTextByUtterance.set(update.utteranceId, update.text);
       return "inserted";
@@ -535,7 +554,7 @@ export class VoiceController extends EventEmitter {
 
   private async runCommand(command: CommandDefinition): Promise<CommandLogEntry["status"]> {
     let status: CommandLogEntry["status"] = "executed";
-    const targets = this.sessionTargetBundleIds ?? command.targetBundleIds;
+    const targets = this.resolveTargetBundleIds(command.targetBundleIds);
     const targetContextId = this.sessionTargetContextId ?? undefined;
     const shouldPostEdit = command.action.key === "return" && Boolean(targetContextId);
 
@@ -568,6 +587,7 @@ export class VoiceController extends EventEmitter {
         command,
         targets,
         targetContextId,
+        this.sessionTargetMode,
       );
     } catch {
       status = "blocked";
@@ -606,12 +626,21 @@ export class VoiceController extends EventEmitter {
     this.router.reset();
     this.sessionTargetBundleIds = null;
     this.sessionTargetContextId = null;
+    this.sessionTargetMode = "configured";
   }
 
   private setSessionTarget(
+    targetMode: CaptureTargetMode,
     targetBundleId: string | undefined,
     targetContextId: string | undefined,
   ): void {
+    this.sessionTargetMode = targetMode;
+    if (targetMode === "live") {
+      this.sessionTargetBundleIds = null;
+      this.sessionTargetContextId = null;
+      this.snapshot.activeTargetBundleId = null;
+      return;
+    }
     const valid = typeof targetBundleId === "string" &&
       targetBundleId.length > 0 &&
       targetBundleId.length <= 240 &&
@@ -619,19 +648,28 @@ export class VoiceController extends EventEmitter {
       targetBundleId !== "local.minkyu.CodexVoiceControl" &&
       targetBundleId !== "local.minkyu.CodexVoiceActionHelper";
     this.sessionTargetBundleIds = valid ? [targetBundleId] : null;
-    this.sessionTargetContextId = valid &&
+    const validContextId = valid &&
       typeof targetContextId === "string" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(targetContextId)
       ? targetContextId.toLowerCase()
       : null;
+    if (targetMode === "pinned" && (!valid || !validContextId)) {
+      throw new Error("Control+Fn could not pin the focused editable field.");
+    }
+    this.sessionTargetContextId = validContextId;
     this.snapshot.activeTargetBundleId = valid
       ? targetBundleId
       : this.snapshot.settings.targetBundleIds[0] ?? null;
   }
 
+  private resolveTargetBundleIds(fallback: string[]): string[] {
+    if (this.sessionTargetMode === "live") return [];
+    return this.sessionTargetBundleIds ?? fallback;
+  }
+
   private fail(error: unknown): void {
     this.snapshot.phase = "error";
-    this.snapshot.error = error instanceof Error ? error.message : "Voice Control stopped unexpectedly.";
+    this.snapshot.error = error instanceof Error ? error.message : "Cursay stopped unexpectedly.";
     this.publish();
   }
 

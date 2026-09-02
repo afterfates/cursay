@@ -2,12 +2,12 @@
 
 ## Product behavior
 
-The primary interaction is a hybrid global `fn` gesture. A short tap freezes the frontmost editable application as the target and locks continuous input on until the next tap. A longer hold uses momentary push-to-talk and ends on release. Both modes show a non-activating overlay, open the same microphone/streaming path, and preserve destination focus.
+The primary interaction is a hybrid global `fn` gesture with two target modes. Plain `fn` follows the current keyboard focus without AX pinning. Holding Control before `fn` freezes the frontmost editable AX field for the session. A short tap locks the selected mode on until the next tap; a longer hold uses momentary push-to-talk and ends on release. Both target modes show a non-activating overlay and use the same microphone/streaming path.
 
 The application has two independent output paths:
 
-1. **Dictation path** — append stable segment text and a deduplicated final to the target frozen at `fn` down.
-2. **Command path** — recognize a final exact macro utterance and dispatch an allowlisted hotkey to that same frozen target or a Codex agent operation.
+1. **Dictation path** — append stable segment text and a deduplicated final to either the live key focus or the AX target frozen by Control+`fn`.
+2. **Command path** — recognize an exact macro utterance and dispatch its hotkey through the same live or pinned route.
 
 Commands never depend on stopping the recording session.
 
@@ -40,7 +40,7 @@ Components:
 
 - Small signed macOS helper with Accessibility permission.
 - Executes only named, preconfigured actions received over authenticated local IPC.
-- Captures a PID/AX element capability at FN-down and revalidates it on every action.
+- Captures a fresh PID/AX element capability only for a new Control+FN session and revalidates it on every pinned action.
 - Receives only bounded insertion suffixes; it never receives microphone data or Codex tokens.
 
 ### Codex agent bridge

@@ -1,422 +1,518 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   CaptureState,
+  CaptureTargetMode,
   CommandDefinition,
-  VoicePhase,
+  ManagerScreen,
+  TranscriptEntry,
   VoiceSnapshot,
 } from "@shared/contracts";
-import {
-  useMicrophoneBridge,
-  type MicrophoneBridge,
-} from "./audio/useMicrophoneBridge";
-import { formatError, getVoiceApi, isElectronRuntime } from "./api";
-import { useVoiceSnapshot } from "./hooks/useVoiceSnapshot";
-import { useCaptureState } from "./hooks/useCaptureState";
+import { useMicrophoneBridge } from "./audio/useMicrophoneBridge";
+import { formatError, getVoiceApi } from "./api";
 import { useCaptureExecutor } from "./hooks/useCaptureExecutor";
+import { useCaptureState } from "./hooks/useCaptureState";
+import { useVoiceSnapshot } from "./hooks/useVoiceSnapshot";
 import { Onboarding } from "./Onboarding";
 
-type Screen = "live" | "commands" | "system";
+const surface = new URLSearchParams(window.location.search).get("surface") === "popover"
+  ? "popover"
+  : "manager";
 
-const phaseCopy: Record<VoicePhase, { kicker: string; lines: [string, string, string] }> = {
-  disabled: { kicker: "STANDBY / MANUAL ARM", lines: ["READY", "FOR", "INTENT."] },
-  connecting: { kicker: "SECURE LINK / OPENING", lines: ["MAKING", "THE", "LINK."] },
-  listening: { kicker: "LIVE / SERVER VAD", lines: ["LISTENING", "FOR", "INTENT."] },
-  speech: { kicker: "VOICE / ACTIVE", lines: ["SPEECH", "IN", "MOTION."] },
-  "awaiting-final": { kicker: "UTTERANCE / CLOSING", lines: ["MAKING", "IT", "FINAL."] },
-  closing: { kicker: "SESSION / CLOSING", lines: ["CLOSING", "THE", "LINK."] },
-  error: { kicker: "LINK / INTERRUPTED", lines: ["CHECK", "THE", "SYSTEM."] },
-};
+document.documentElement.dataset.surface = surface;
 
-function formatClock(milliseconds: number): string {
-  const total = Math.max(0, Math.floor(milliseconds / 1_000));
-  const minutes = Math.floor(total / 60).toString().padStart(2, "0");
-  const seconds = (total % 60).toString().padStart(2, "0");
-  return `${minutes}:${seconds}`;
-}
-
-function StatusStamp({ good, children }: { good: boolean; children: React.ReactNode }) {
-  return <span className={`status-stamp ${good ? "is-good" : ""}`}>{children}</span>;
-}
-
-function Rail({ active, setActive, phase }: { active: Screen; setActive: (value: Screen) => void; phase: VoicePhase }) {
+function BrandMark({ size = 28 }: { size?: number }) {
   return (
-    <aside className="rail">
-      <div className="traffic-spacer" />
-      <button className="brand" onClick={() => setActive("live")} aria-label="Open live view">
-        <span className="brand-mark">V/C</span>
-        <span className="brand-copy">CODEX<br />VOICE CONTROL</span>
-      </button>
-      <nav className="rail-nav" aria-label="Primary">
-        {(["live", "commands", "system"] as Screen[]).map((item, index) => (
-          <button
-            key={item}
-            className={active === item ? "active" : ""}
-            onClick={() => setActive(item)}
-          >
-            <span>0{index + 1}</span>
-            {item.toUpperCase()}
-          </button>
-        ))}
-      </nav>
-      <div className="rail-footer">
-        <span className={`phase-dot phase-${phase}`} />
-        <span>{phase.replace("-", " ").toUpperCase()}</span>
-        <small>LOCAL CONTROL / 0.1</small>
-      </div>
-    </aside>
+    <svg
+      className="brand-symbol"
+      width={size}
+      height={Math.round(size * 0.58)}
+      viewBox="0 0 48 28"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M2 15h5l3-7 5 14 5-17 5 20 5-14 4 8h6"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M43 5v19" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+    </svg>
   );
 }
 
-function Waveform({ level, phase }: { level: number; phase: VoicePhase }) {
-  const bars = useMemo(
-    () => Array.from({ length: 48 }, (_, index) => {
-      const wave = 0.18 + Math.abs(Math.sin(index * 0.71)) * 0.5;
-      const speech = phase === "speech" ? 0.22 : 0.04;
-      return Math.max(0.08, Math.min(1, wave * (level * 2.8 + speech)));
-    }),
-    [level, phase],
-  );
-  return (
-    <div className="waveform" aria-label="Microphone level">
-      {bars.map((height, index) => (
-        <i key={index} style={{ height: `${Math.round(height * 100)}%` }} />
-      ))}
-    </div>
-  );
+function LineIcon({ name }: { name: "follow" | "pin" | "history" | "settings" | "copy" | "search" | "general" | "commands" | "privacy" }) {
+  const common = {
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.7,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+  };
+  if (name === "follow") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path {...common} d="M3 13c2.2-4.7 4.4-4.7 6.5 0s4.3 4.7 6.5 0c1.5-3.2 3-4.2 5-2.2" /><path {...common} d="m18 7 3.2 3.7-4.6.8" /></svg>;
+  }
+  if (name === "pin") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path {...common} d="m9 3 6 2-.8 4 3.3 3.3-4.9 1.1L10 19l-1-5.6-4.7-2.1L8.2 8z" /><path {...common} d="m10 19-2 3" /></svg>;
+  }
+  if (name === "history") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path {...common} d="M4 7v5h5" /><path {...common} d="M5.3 17a8 8 0 1 0-.8-9" /><path {...common} d="M12 8v4l2.8 1.8" /></svg>;
+  }
+  if (name === "settings") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><circle {...common} cx="12" cy="12" r="3" /><path {...common} d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4" /></svg>;
+  }
+  if (name === "copy") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><rect {...common} x="8" y="8" width="11" height="11" rx="2" /><path {...common} d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></svg>;
+  }
+  if (name === "search") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><circle {...common} cx="10.5" cy="10.5" r="6.5" /><path {...common} d="m15.5 15.5 5 5" /></svg>;
+  }
+  if (name === "general") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path {...common} d="M4 7h16M4 17h16" /><circle {...common} cx="9" cy="7" r="2" /><circle {...common} cx="15" cy="17" r="2" /></svg>;
+  }
+  if (name === "commands") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path {...common} d="M8 4 4 8l4 4M16 12l4 4-4 4M14 3l-4 18" /></svg>;
+  }
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path {...common} d="M12 3 5 6v5c0 4.6 2.8 8.1 7 10 4.2-1.9 7-5.4 7-10V6z" /><path {...common} d="m9 12 2 2 4-5" /></svg>;
 }
 
-function SessionMetrics({ snapshot, elapsed }: { snapshot: VoiceSnapshot; elapsed: number }) {
-  const metrics = [
-    ["SESSION", snapshot.sessionStartedAt ? formatClock(elapsed) : "—"],
-    ["VAD CLOSE", `${snapshot.settings.silenceDurationMs} MS`],
-    ["DELIVERY", snapshot.deliveryMode.toUpperCase()],
-    ["UTTERANCES", snapshot.utteranceCount.toString().padStart(2, "0")],
-    ["TARGET", snapshot.activeTargetBundleId ?? (snapshot.settings.outputMode === "codex" ? "CODEX" : "SCRATCH")],
-    ["ROLLOVERS", snapshot.reconnectCount.toString().padStart(2, "0")],
-  ];
-  return (
-    <div className="metrics-grid">
-      {metrics.map(([label, value]) => (
-        <div key={label}>
-          <span>{label}</span>
-          <strong>{value}</strong>
-        </div>
-      ))}
-    </div>
-  );
+function Keycap({ children }: { children: ReactNode }) {
+  return <kbd>{children}</kbd>;
 }
 
-function LiveView({
-  snapshot,
-  setSnapshot,
-  microphone,
-  capture,
+function StatusDot({ good = false, active = false }: { good?: boolean; active?: boolean }) {
+  return <span className={`status-dot${good ? " is-good" : ""}${active ? " is-active" : ""}`} />;
+}
+
+function formatTime(value: number): string {
+  return new Date(value).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function captureIsRunning(capture: CaptureState): boolean {
+  return capture.phase === "starting" || capture.phase === "active" || capture.phase === "stopping";
+}
+
+function modeLabel(mode?: CaptureTargetMode | null): string {
+  if (mode === "pinned") return "Pin";
+  if (mode === "live") return "Follow";
+  return "Manual";
+}
+
+function ModeRow({
+  mode,
+  title,
+  detail,
+  shortcut,
+  active,
 }: {
-  snapshot: VoiceSnapshot;
-  setSnapshot: (value: VoiceSnapshot) => void;
-  microphone: MicrophoneBridge;
-  capture: CaptureState;
+  mode: "follow" | "pin";
+  title: string;
+  detail: string;
+  shortcut: ReactNode;
+  active?: boolean;
 }) {
-  const [elapsed, setElapsed] = useState(0);
+  return (
+    <div className={`mode-row${active ? " is-active" : ""}`}>
+      <span className="mode-icon"><LineIcon name={mode} /></span>
+      <span className="mode-copy"><strong>{title}</strong><small>{detail}</small></span>
+      <Keycap>{shortcut}</Keycap>
+    </div>
+  );
+}
+
+function PopoverApp() {
+  const [snapshot] = useVoiceSnapshot();
+  const capture = useCaptureState();
   const [notice, setNotice] = useState<string | null>(null);
-  const phase = phaseCopy[snapshot.phase];
+  const running = captureIsRunning(capture);
+  const latest = snapshot.transcripts.find((entry) => entry.text.trim().length > 0);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setElapsed(snapshot.sessionStartedAt ? Date.now() - snapshot.sessionStartedAt : 0);
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [snapshot.sessionStartedAt]);
+  const stateCopy = capture.phase === "error"
+    ? { label: "Needs attention", headline: "Something interrupted Cursay." }
+    : snapshot.postProcessing
+      ? { label: "Refining", headline: "Polishing your words." }
+      : capture.phase === "starting"
+        ? { label: "Starting", headline: "Getting ready to listen." }
+        : capture.phase === "stopping"
+          ? { label: "Finishing", headline: "Finishing this thought." }
+          : capture.phase === "active" && capture.targetMode === "pinned"
+            ? { label: "Listening", headline: "Pinned and listening." }
+            : capture.phase === "active"
+              ? { label: "Listening", headline: "Following your cursor." }
+              : { label: "Ready", headline: "Ready when you are." };
 
-  async function toggleListening() {
+  async function stopCapture() {
     setNotice(null);
     try {
-      const action = capture.phase === "idle" || capture.phase === "error"
-        ? "start"
-        : "stop";
-      await getVoiceApi().requestCapture(action);
+      await getVoiceApi().requestCapture("stop");
     } catch (error) {
       setNotice(formatError(error));
     }
   }
 
-  async function changeOutput(outputMode: "codex" | "scratch") {
-    setSnapshot(await getVoiceApi().updateSettings({ outputMode }));
+  if (!snapshot.settings.onboardingComplete) {
+    return (
+      <main className="popover-shell popover-setup">
+        <header className="popover-header">
+          <div className="compact-brand"><BrandMark /><strong>Cursay</strong></div>
+        </header>
+        <section>
+          <span className="popover-kicker">FIRST RUN</span>
+          <h1>Let’s get you ready.</h1>
+          <p>마이크, 손쉬운 사용 도우미, Codex 연결을 순서대로 확인합니다.</p>
+        </section>
+        <button className="primary-action" onClick={() => void getVoiceApi().showWindow("settings")}>Continue setup</button>
+      </main>
+    );
   }
 
-  const captureEngaged =
-    capture.phase === "starting" ||
-    capture.phase === "active" ||
-    capture.phase === "stopping";
-  const listenLabel = capture.phase === "starting"
-    ? "CANCEL START"
-    : capture.phase === "active"
-      ? "STOP LISTENING"
-      : capture.phase === "stopping"
-        ? capture.error ? "RECOVERING…" : "STOPPING…"
-        : "START LISTENING";
-
   return (
-    <section className="view live-view">
-      <header className="topline">
-        <div>
-          <span className="eyebrow">SYSTEM-WIDE PUSH TO TALK · CODEX TRANSCRIPTION / MACOS</span>
-          <h1>VOICE / CONTROL</h1>
-        </div>
-        <div className="status-row">
-          <StatusStamp good={snapshot.auth === "ready"}>AUTH {snapshot.auth}</StatusStamp>
-          <StatusStamp good={snapshot.accessibility === "trusted"}>AX {snapshot.accessibility}</StatusStamp>
-          <StatusStamp good={snapshot.fnMonitorAvailable}>FN {snapshot.fnMonitorAvailable ? "ARMED" : "OFFLINE"}</StatusStamp>
-          <StatusStamp good={isElectronRuntime()}>LOCAL HOST</StatusStamp>
-        </div>
+    <main className="popover-shell">
+      <header className="popover-header">
+        <div className="compact-brand"><BrandMark /><strong>Cursay</strong></div>
+        <div className="compact-status"><StatusDot good={!capture.error} active={running} /><span>{stateCopy.label}</span></div>
       </header>
 
-      <div className="live-grid">
-        <article className="hero-ticket">
-          <div className="ticket-index">
-            <span>LIVE INPUT / 001</span>
-            <span>{snapshot.postProcessing
-              ? "CONTEXT CORRECTION · LUNA MAX"
-              : snapshot.fnMonitorAvailable
-                ? `CAPTURE ${capture.phase.toUpperCase()} · TAP FN / HOLD`
-                : phase.kicker}</span>
-          </div>
-          <div className="hero-copy" aria-live="polite">
-            {phase.lines.map((line) => <span key={line}>{line}</span>)}
-          </div>
-          <Waveform level={microphone.level} phase={snapshot.phase} />
-          <div className="hero-controls">
-            <button
-              className={`listen-button ${captureEngaged ? "is-stop" : ""}`}
-              onClick={() => void toggleListening()}
-              disabled={capture.phase === "stopping"}
-            >
-              <span>{listenLabel}</span>
-              <b>{captureEngaged ? "■" : "●"}</b>
-            </button>
-            <div className="output-switch" aria-label="Manual session output target">
-              <button
-                className={snapshot.settings.outputMode === "codex" ? "active" : ""}
-                onClick={() => void changeOutput("codex")}
-              >CODEX</button>
-              <button
-                className={snapshot.settings.outputMode === "scratch" ? "active" : ""}
-                onClick={() => void changeOutput("scratch")}
-              >SCRATCH</button>
-            </div>
-          </div>
-          {(notice || capture.error || microphone.error || snapshot.error) && (
-            <div className="error-ribbon">{notice || capture.error || microphone.error || snapshot.error}</div>
-          )}
-          <SessionMetrics snapshot={snapshot} elapsed={elapsed} />
-        </article>
+      <section className="popover-state" aria-live="polite">
+        <h1>{stateCopy.headline}</h1>
+        {running && <button className="stop-capture" onClick={() => void stopCapture()}>Stop</button>}
+      </section>
 
-        <aside className="live-sidebar">
-          <section className="paper-panel target-panel">
-            <div className="section-label"><span>PUSH TARGET</span><b>01</b></div>
-            <h2>FN-DOWN<br />APP.</h2>
-            <div className="target-id">{snapshot.activeTargetBundleId ?? "FRONTMOST EDITOR"}</div>
-            <p>{capture.targetContextId ? "AX TARGET PINNED / BACKGROUND" : "FOREGROUND FALLBACK"}</p>
-          </section>
-          <section className="dark-panel command-panel">
-            <div className="section-label"><span>ARMED COMMAND</span><b>02</b></div>
-            <h3>“{snapshot.settings.commands[0]?.phrases[0] ?? "—"}”</h3>
-            <p>PRESS RETURN / CONSUME PHRASE</p>
-            <i className={snapshot.settings.commands[0]?.enabled ? "armed" : ""} />
-          </section>
-        </aside>
-      </div>
+      <section className="mode-list" aria-label="Voice input shortcuts">
+        <ModeRow
+          mode="follow"
+          title="Follow"
+          detail="Current cursor"
+          shortcut="Fn"
+          active={running && capture.targetMode === "live"}
+        />
+        <ModeRow
+          mode="pin"
+          title="Pin"
+          detail="Pinned field"
+          shortcut={<>Control <span>+</span> Fn</>}
+          active={running && capture.targetMode === "pinned"}
+        />
+      </section>
 
-      <section className="ledger">
-        <div className="section-heading">
-          <div><span>03 / TRANSCRIPT LEDGER</span><h2>LIVE UTTERANCES</h2></div>
-          <span>IN MEMORY / {snapshot.transcripts.length.toString().padStart(2, "0")}</span>
-        </div>
-        {snapshot.transcripts.length === 0 ? (
-          <div className="empty-ledger"><span>NO TRANSCRIPT EVENTS</span><small>— WAITING FOR MANUAL START</small></div>
+      <section className="latest-block">
+        <span className="section-caption">Latest</span>
+        {latest ? (
+          <div className="latest-entry">
+            <p>{latest.text}</p>
+            <time>{formatTime(latest.createdAt)}</time>
+          </div>
         ) : (
-          <div className="ledger-rows">
-            {snapshot.transcripts.map((entry, index) => (
-              <div className="ledger-row" key={entry.id}>
-                <b>{String(index + 1).padStart(2, "0")}</b>
-                <p>{entry.text || `[${entry.commandId}]`}</p>
-                <span>{entry.stage.toUpperCase()} / {entry.route.toUpperCase()}</span>
-                <time>{new Date(entry.createdAt).toLocaleTimeString("ko-KR", { hour12: false })}</time>
-              </div>
-            ))}
-          </div>
+          <div className="latest-empty">Your latest words will appear here.</div>
         )}
       </section>
+
+      {notice && <p className="popover-notice">{notice}</p>}
+
+      <footer className="popover-footer">
+        <button onClick={() => void getVoiceApi().showWindow("history")}><LineIcon name="history" />History</button>
+        <button onClick={() => void getVoiceApi().showWindow("settings")}><LineIcon name="settings" />Settings</button>
+      </footer>
+    </main>
+  );
+}
+
+function ManagerTopbar({ screen, setScreen }: { screen: ManagerScreen; setScreen: (screen: ManagerScreen) => void }) {
+  return (
+    <header className="manager-topbar">
+      <div className="topbar-brand"><BrandMark size={24} /><strong>Cursay</strong></div>
+      <nav aria-label="Main navigation">
+        {(["history", "commands", "settings"] as ManagerScreen[]).map((item) => (
+          <button key={item} className={screen === item ? "active" : ""} onClick={() => setScreen(item)}>
+            {item[0].toUpperCase() + item.slice(1)}
+          </button>
+        ))}
+      </nav>
+    </header>
+  );
+}
+
+function HistoryView({ snapshot }: { snapshot: VoiceSnapshot }) {
+  const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  const entries = useMemo(() => {
+    const normalized = query.trim().toLocaleLowerCase();
+    return snapshot.transcripts.filter((entry) => {
+      const display = entry.text || entry.commandId || "";
+      return !normalized || display.toLocaleLowerCase().includes(normalized);
+    });
+  }, [query, snapshot.transcripts]);
+
+  async function copyEntry(entry: TranscriptEntry) {
+    if (!entry.text) return;
+    await navigator.clipboard.writeText(entry.text);
+    setCopied(entry.id);
+    window.setTimeout(() => setCopied((current) => current === entry.id ? null : current), 1_200);
+  }
+
+  return (
+    <section className="manager-page history-page">
+      <div className="page-heading history-heading">
+        <div><span className="page-kicker">RECENT DICTATION</span><h1>What you said.</h1></div>
+        <label className="search-field"><LineIcon name="search" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search" /></label>
+      </div>
+
+      <div className="history-section-head"><span>Today</span><small>{entries.length} entries · kept in memory</small></div>
+      {entries.length === 0 ? (
+        <div className="editorial-empty"><BrandMark size={38} /><h2>No words here yet.</h2><p>Use Fn for Follow or Control + Fn for Pin.</p></div>
+      ) : (
+        <div className="history-list">
+          {entries.map((entry) => {
+            const isExpanded = expanded === entry.id;
+            const label = entry.text || `Command: ${entry.commandId ?? "executed"}`;
+            return (
+              <article className={`history-row${isExpanded ? " is-expanded" : ""}`} key={entry.id}>
+                <button className="history-main" onClick={() => setExpanded(isExpanded ? null : entry.id)}>
+                  <StatusDot good={entry.route !== "blocked"} />
+                  <span className="history-text">{label}</span>
+                  <time>{formatTime(entry.createdAt)}</time>
+                  <Keycap>{entry.targetMode === "pinned" ? "⌃ Fn" : "Fn"}</Keycap>
+                  <span className="history-mode">{modeLabel(entry.targetMode)}</span>
+                </button>
+                <button className="copy-button" disabled={!entry.text} onClick={() => void copyEntry(entry)} aria-label="Copy transcript"><LineIcon name="copy" />{copied === entry.id ? "Copied" : "Copy"}</button>
+                {isExpanded && (
+                  <div className="history-detail">
+                    <p>{label}</p>
+                    <span>{entry.stage === "final" ? "Final transcript" : "Live segment"} · {entry.route}</span>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
 
-function CommandsView({ snapshot, setSnapshot }: { snapshot: VoiceSnapshot; setSnapshot: (value: VoiceSnapshot) => void }) {
-  const command = snapshot.settings.commands[0];
-  const [phraseText, setPhraseText] = useState(command?.phrases.join(" / ") ?? "");
-  useEffect(() => setPhraseText(command?.phrases.join(" / ") ?? ""), [command]);
-  if (!command) return null;
+function Toggle({ checked, onClick, label }: { checked: boolean; onClick: () => void; label: string }) {
+  return <button type="button" className={`toggle${checked ? " is-on" : ""}`} onClick={onClick} aria-label={label} aria-pressed={checked}><span /></button>;
+}
+
+function CommandEditor({ command, setSnapshot }: { command: CommandDefinition; setSnapshot: (snapshot: VoiceSnapshot) => void }) {
+  const [phraseText, setPhraseText] = useState(command.phrases.join(" / "));
+  const [expanded, setExpanded] = useState(true);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => setPhraseText(command.phrases.join(" / ")), [command.phrases]);
 
   async function save(patch: Partial<CommandDefinition> = {}) {
     const phrases = phraseText.split("/").map((item) => item.trim()).filter(Boolean);
-    const next = { ...command, ...patch, phrases: phrases.length > 0 ? phrases : command.phrases };
+    const next = { ...command, ...patch, phrases: phrases.length ? phrases : command.phrases };
     setSnapshot(await getVoiceApi().updateCommand(next));
+    setSaved(true);
+    window.setTimeout(() => setSaved(false), 1_200);
   }
 
   return (
-    <section className="view">
-      <header className="topline">
-        <div><span className="eyebrow">EXACT MATCHING · STABLE SEGMENT OR FINAL</span><h1>COMMAND / ROUTER</h1></div>
-        <StatusStamp good={command.enabled}>{command.enabled ? "ARMED" : "DISABLED"}</StatusStamp>
-      </header>
-      <div className="command-sheet">
-        <div className="command-number">01</div>
-        <div className="command-title">
-          <span>COMMAND ID / {command.id}</span>
-          <h2>{command.label}</h2>
-        </div>
-        <button className={`square-toggle ${command.enabled ? "active" : ""}`} onClick={() => void save({ enabled: !command.enabled })}>
-          {command.enabled ? "ON" : "OFF"}
+    <article className={`command-editor${expanded ? " is-expanded" : ""}`}>
+      <header>
+        <button className="command-disclosure" onClick={() => setExpanded(!expanded)}>
+          <span>Press {command.action.key}</span><small>{expanded ? "Hide details" : command.phrases.join(" · ")}</small>
         </button>
-        <label className="field phrase-field">
-          <span>EXACT PHRASES / SEPARATE WITH “/”</span>
-          <input value={phraseText} onChange={(event) => setPhraseText(event.target.value)} />
-        </label>
-        <div className="command-specs">
-          <div><span>ACTION</span><strong>RETURN</strong></div>
-          <div><span>TARGET</span><strong>FN-DOWN APP</strong></div>
-          <div><span>COOLDOWN</span><strong>{command.cooldownMs} MS</strong></div>
-          <div><span>TRANSCRIPT</span><strong>CONSUMED</strong></div>
+        <Toggle checked={command.enabled} onClick={() => void save({ enabled: !command.enabled })} label={`Toggle ${command.label}`} />
+      </header>
+      {expanded && (
+        <div className="command-body">
+          <label><span>When I say</span><input value={phraseText} onChange={(event) => setPhraseText(event.target.value)} /></label>
+          <div className="command-action-row"><span>Cursay will</span><Keycap>Return</Keycap></div>
+          <div className="command-rule"><span>Exact phrases only</span><small>Longer sentences will never trigger this command.</small></div>
+          <button className="quiet-save" onClick={() => void save()}>{saved ? "Saved" : "Save command"}</button>
         </div>
-        <button className="save-button" onClick={() => void save()}>SAVE COMMAND <b>↗</b></button>
-      </div>
-      <section className="routing-rule">
-        <span>SAFETY RULE / 001</span>
-        <p>ONLY AN EXACT UNDELIVERED SEGMENT FIRES.<br />LONGER TEXT NEVER NEAR-MATCHES.</p>
-      </section>
-      <section className="ledger command-log">
-        <div className="section-heading"><div><span>02 / ACTION LEDGER</span><h2>COMMAND IDS ONLY</h2></div></div>
-        {snapshot.commandLog.length === 0 ? <div className="empty-ledger"><span>NO COMMANDS FIRED</span></div> : snapshot.commandLog.map((entry) => (
-          <div className="ledger-row" key={entry.id}><b>↳</b><p>{entry.commandId}</p><span>{entry.status}</span><time>{new Date(entry.createdAt).toLocaleTimeString("ko-KR", { hour12: false })}</time></div>
-        ))}
-      </section>
-    </section>
+      )}
+    </article>
   );
 }
 
-function SystemView({ snapshot, setSnapshot }: { snapshot: VoiceSnapshot; setSnapshot: (value: VoiceSnapshot) => void }) {
-  const [notice, setNotice] = useState<string | null>(null);
-  async function requestAccessibility() {
-    setNotice("SYSTEM SETTINGS REQUESTED — RETURN HERE AND PRESS REFRESH.");
-    setSnapshot(await getVoiceApi().requestAccessibility());
-  }
-  async function refreshAccessibility() {
-    setSnapshot(await getVoiceApi().refreshAccessibility());
-    setNotice(null);
-  }
-  async function updateSilence(value: number) {
-    setSnapshot(await getVoiceApi().updateSettings({ silenceDurationMs: value }));
+function CommandsView({ snapshot, setSnapshot }: { snapshot: VoiceSnapshot; setSnapshot: (snapshot: VoiceSnapshot) => void }) {
+  async function addCommand() {
+    const command: CommandDefinition = {
+      id: `return-${Date.now()}`,
+      label: "PRESS RETURN",
+      phrases: ["new phrase"],
+      match: "exact-segment-or-final",
+      consumeTranscript: true,
+      cooldownMs: 1_000,
+      targetBundleIds: snapshot.settings.targetBundleIds,
+      action: { type: "hotkey", key: "return", modifiers: [] },
+      enabled: false,
+    };
+    setSnapshot(await getVoiceApi().updateCommand(command));
   }
 
   return (
-    <section className="view">
-      <header className="topline">
-        <div><span className="eyebrow">LOCAL BOUNDARY · NO STORED CREDENTIALS</span><h1>SYSTEM / CONTROL</h1></div>
-        <StatusStamp good={snapshot.auth === "ready"}>PROTOCOL 001</StatusStamp>
-      </header>
-      <div className="system-grid">
-        <section className="system-block paper-panel">
-          <div className="section-label"><span>AUTH BROKER</span><b>01</b></div>
-          <h2>{snapshot.auth.toUpperCase()}</h2>
-          <dl>
-            <div><dt>SOURCE</dt><dd>CODEX APP-SERVER</dd></div>
-            <div><dt>STORAGE</dt><dd>MEMORY ONLY</dd></div>
-            <div><dt>ENDPOINT</dt><dd>DICTATION / STREAM</dd></div>
-          </dl>
-        </section>
-        <section className="system-block paper-panel">
-          <div className="section-label"><span>ACCESSIBILITY</span><b>02</b></div>
-          <h2>{snapshot.accessibility.toUpperCase()}</h2>
-          <dl>
-            <div><dt>HELPER</dt><dd>{snapshot.helperVersion ?? "NOT FOUND"}</dd></div>
-            <div><dt>FN MONITOR</dt><dd>{snapshot.fnMonitorAvailable ? "ARMED" : "OFFLINE"}</dd></div>
-            <div><dt>SCOPE</dt><dd>TEXT + ALLOWLISTED KEYS</dd></div>
-            <div><dt>INPUT MONITOR</dt><dd>NOT REQUIRED</dd></div>
-          </dl>
-          <div className="button-pair">
-            <button onClick={() => void requestAccessibility()}>REQUEST ACCESS</button>
-            <button onClick={() => void refreshAccessibility()}>REFRESH</button>
+    <section className="manager-page commands-page">
+      <div className="page-heading split-heading">
+        <div><span className="page-kicker">EXACT VOICE COMMANDS</span><h1>Say this. Do that.</h1></div>
+        <button className="secondary-action" onClick={() => void addCommand()}>New command</button>
+      </div>
+      <div className="command-list">
+        {snapshot.settings.commands.map((command) => <CommandEditor key={command.id} command={command} setSnapshot={setSnapshot} />)}
+      </div>
+      <p className="page-footnote">Commands run only when a complete live segment or final transcript matches exactly.</p>
+    </section>
+  );
+}
+
+type SettingsSection = "general" | "shortcuts" | "commands" | "privacy";
+
+function PermissionRow({ label, value, good }: { label: string; value: string; good: boolean }) {
+  return <div className="permission-row"><span>{label}</span><strong><StatusDot good={good} />{value}</strong></div>;
+}
+
+function SettingsView({
+  snapshot,
+  setSnapshot,
+  navigate,
+}: {
+  snapshot: VoiceSnapshot;
+  setSnapshot: (snapshot: VoiceSnapshot) => void;
+  navigate: (screen: ManagerScreen) => void;
+}) {
+  const [section, setSection] = useState<SettingsSection>("shortcuts");
+  const [notice, setNotice] = useState<string | null>(null);
+
+  async function run(action: () => Promise<VoiceSnapshot>) {
+    setNotice(null);
+    try {
+      setSnapshot(await action());
+    } catch (error) {
+      setNotice(formatError(error));
+    }
+  }
+
+  const navItems: Array<{ id: SettingsSection; label: string; icon: "general" | "follow" | "commands" | "privacy" }> = [
+    { id: "general", label: "General", icon: "general" },
+    { id: "shortcuts", label: "Shortcuts", icon: "follow" },
+    { id: "commands", label: "Commands", icon: "commands" },
+    { id: "privacy", label: "Privacy", icon: "privacy" },
+  ];
+
+  return (
+    <section className="settings-layout">
+      <aside className="settings-sidebar">
+        <div className="settings-brand"><BrandMark size={23} /><strong>Cursay</strong></div>
+        <nav aria-label="Settings sections">
+          {navItems.map((item) => (
+            <button key={item.id} className={section === item.id ? "active" : ""} onClick={() => setSection(item.id)}><LineIcon name={item.icon} />{item.label}</button>
+          ))}
+        </nav>
+        <small>Cursay 0.1</small>
+      </aside>
+
+      <div className="settings-content">
+        {section === "shortcuts" && (
+          <div className="settings-page">
+            <span className="page-kicker">VOICE INPUT</span>
+            <h1>Shortcuts</h1>
+            <section className="settings-card shortcut-card">
+              <ModeRow mode="follow" title="Follow" detail="Type at the current cursor" shortcut="Fn" />
+              <ModeRow mode="pin" title="Pin" detail="Keep one field for the session" shortcut={<>Control <span>+</span> Fn</>} />
+            </section>
+            <h2>Behavior</h2>
+            <section className="settings-card compact-rows">
+              <div><span>Tap</span><strong>Start or stop</strong></div>
+              <div><span>Hold</span><strong>Push to talk</strong></div>
+            </section>
+            <section className="settings-card permission-summary">
+              <PermissionRow label="Microphone" value={snapshot.microphonePermission === "granted" ? "Allowed" : snapshot.microphonePermission} good={snapshot.microphonePermission === "granted"} />
+              <PermissionRow label="Accessibility" value={snapshot.accessibility === "trusted" ? "Allowed" : snapshot.accessibility} good={snapshot.accessibility === "trusted"} />
+              <PermissionRow label="Codex" value={snapshot.auth === "ready" ? "Connected" : snapshot.auth} good={snapshot.auth === "ready"} />
+            </section>
           </div>
-          <button
-            className="rerun-onboarding"
-            onClick={() => void getVoiceApi().updateSettings({ onboardingComplete: false, onboardingStep: 0 }).then(setSnapshot)}
-          >RUN ONBOARDING AGAIN</button>
-          {notice && <p className="system-notice">{notice}</p>}
-        </section>
-        <section className="system-block dark-panel full-width">
-          <div className="section-label"><span>TRANSCRIPTION</span><b>03</b></div>
-          <div className="provider-row">
-            <button
-              className={snapshot.settings.provider === "codex-stream" ? "active" : ""}
-              onClick={() => void getVoiceApi().updateSettings({ provider: "codex-stream" }).then(setSnapshot)}
-            >
-              <span>01</span><strong>CODEX STREAM</strong><small>READY / SEGMENT STREAM</small>
-            </button>
-            <button className="unavailable" disabled>
-              <span>02</span><strong>LOCAL WHISPER</strong><small>RUNTIME REQUIRED / NEXT</small>
-            </button>
+        )}
+
+        {section === "general" && (
+          <div className="settings-page">
+            <span className="page-kicker">APPLICATION</span>
+            <h1>General</h1>
+            <h2>Transcription</h2>
+            <section className="settings-card provider-card">
+              <button className="provider-choice active" onClick={() => void run(() => getVoiceApi().updateSettings({ provider: "codex-stream" }))}><span><strong>Codex Stream</strong><small>Live segment delivery</small></span><StatusDot good /></button>
+              <button className="provider-choice" disabled><span><strong>Local Whisper</strong><small>Runtime and model required</small></span><small>Unavailable</small></button>
+            </section>
+            <h2>Utterance close</h2>
+            <section className="settings-card range-setting">
+              <input type="range" min="300" max="2000" step="100" value={snapshot.settings.silenceDurationMs} onChange={(event) => void run(() => getVoiceApi().updateSettings({ silenceDurationMs: Number(event.target.value) }))} />
+              <Keycap>{snapshot.settings.silenceDurationMs} ms</Keycap>
+            </section>
+            <section className="settings-card compact-rows startup-setting">
+              <div><span><strong>Launch at login</strong><small>Starts muted in the menu bar</small></span><Toggle checked={snapshot.settings.launchAtLogin} onClick={() => void run(() => getVoiceApi().updateSettings({ launchAtLogin: !snapshot.settings.launchAtLogin }))} label="Launch at login" /></div>
+            </section>
           </div>
-          <label className="silence-control">
-            <span>UTTERANCE CLOSE</span>
-            <input
-              type="range"
-              min="300"
-              max="2000"
-              step="100"
-              value={snapshot.settings.silenceDurationMs}
-              onChange={(event) => void updateSilence(Number(event.target.value))}
-            />
-            <b>{snapshot.settings.silenceDurationMs} MS</b>
-          </label>
-          <button
-            className={`login-toggle ${snapshot.settings.launchAtLogin ? "active" : ""}`}
-            onClick={() => void getVoiceApi().updateSettings({ launchAtLogin: !snapshot.settings.launchAtLogin }).then(setSnapshot)}
-          >
-            <span>STARTUP</span>
-            <strong>LAUNCH AT LOGIN</strong>
-            <small>{snapshot.settings.launchAtLogin ? "ON / STARTS MUTED" : "OFF"}</small>
-          </button>
-        </section>
+        )}
+
+        {section === "commands" && (
+          <div className="settings-page">
+            <span className="page-kicker">AUTOMATION</span>
+            <h1>Commands</h1>
+            <section className="settings-card settings-callout">
+              <LineIcon name="commands" />
+              <div><strong>{snapshot.settings.commands.length} configured</strong><p>Manage exact spoken phrases and the keys they send.</p></div>
+              <button className="secondary-action" onClick={() => navigate("commands")}>Open commands</button>
+            </section>
+          </div>
+        )}
+
+        {section === "privacy" && (
+          <div className="settings-page">
+            <span className="page-kicker">LOCAL PERMISSIONS</span>
+            <h1>Privacy</h1>
+            <section className="settings-card privacy-card">
+              <PermissionRow label="Microphone" value={snapshot.microphonePermission === "granted" ? "Allowed" : snapshot.microphonePermission} good={snapshot.microphonePermission === "granted"} />
+              <div className="permission-actions"><button onClick={() => void run(() => getVoiceApi().requestMicrophonePermission())}>Request microphone</button><button onClick={() => void run(() => getVoiceApi().refreshMicrophonePermission())}>Refresh</button></div>
+              <PermissionRow label="Accessibility helper" value={snapshot.accessibility === "trusted" ? "Allowed" : snapshot.accessibility} good={snapshot.accessibility === "trusted" && snapshot.fnMonitorAvailable} />
+              <div className="permission-actions"><button onClick={() => void run(() => getVoiceApi().requestAccessibility())}>Request access</button><button onClick={() => void getVoiceApi().openAccessibilitySettings()}>System Settings</button><button onClick={() => void run(() => getVoiceApi().refreshAccessibility())}>Refresh</button></div>
+              <PermissionRow label="Codex session" value={snapshot.auth === "ready" ? "Connected" : snapshot.auth} good={snapshot.auth === "ready"} />
+              <div className="permission-actions"><button onClick={() => void run(() => getVoiceApi().checkCodexAuth())}>Check connection</button></div>
+            </section>
+            <p className="privacy-note">권한 요청은 버튼을 눌렀을 때만 실행됩니다. Input Monitoring 권한은 사용하지 않습니다.</p>
+            <button className="text-action" onClick={() => void run(() => getVoiceApi().updateSettings({ onboardingComplete: false, onboardingStep: 0 }))}>Run onboarding again</button>
+          </div>
+        )}
+        {notice && <div className="settings-notice">{notice}</div>}
       </div>
     </section>
   );
 }
 
-export default function App() {
-  const [screen, setScreen] = useState<Screen>("live");
+function ManagerApp() {
+  const [screen, setScreen] = useState<ManagerScreen>("history");
   const [snapshot, setSnapshot] = useVoiceSnapshot();
   const capture = useCaptureState();
   const microphone = useMicrophoneBridge();
   useCaptureExecutor(capture, microphone);
 
+  useEffect(() => getVoiceApi().onEvent((event) => {
+    if (event.type === "navigate") setScreen(event.screen);
+  }), []);
+
   if (!snapshot.settings.onboardingComplete) {
     return <Onboarding snapshot={snapshot} setSnapshot={setSnapshot} />;
   }
+
   return (
-    <main className="app-shell">
-      <Rail active={screen} setActive={setScreen} phase={snapshot.phase} />
-      <div className="content">
-        {screen === "live" && (
-          <LiveView
-            snapshot={snapshot}
-            setSnapshot={setSnapshot}
-            microphone={microphone}
-            capture={capture}
-          />
-        )}
-        {screen === "commands" && <CommandsView snapshot={snapshot} setSnapshot={setSnapshot} />}
-        {screen === "system" && <SystemView snapshot={snapshot} setSnapshot={setSnapshot} />}
-      </div>
+    <main className="manager-shell">
+      <ManagerTopbar screen={screen} setScreen={setScreen} />
+      {screen === "history" && <HistoryView snapshot={snapshot} />}
+      {screen === "commands" && <CommandsView snapshot={snapshot} setSnapshot={setSnapshot} />}
+      {screen === "settings" && <SettingsView snapshot={snapshot} setSnapshot={setSnapshot} navigate={setScreen} />}
     </main>
   );
+}
+
+export default function App() {
+  return surface === "popover" ? <PopoverApp /> : <ManagerApp />;
 }

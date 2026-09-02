@@ -3,7 +3,7 @@ import Cocoa
 import Foundation
 import Network
 
-private let helperVersion = "0.5.5"
+private let helperVersion = "0.6.0"
 private let maximumRequestAgeMs: Double = 5_000
 private var functionKeyMonitorAvailable = false
 private let excludedBundleIds = Set([
@@ -19,6 +19,7 @@ private struct Request: Decodable {
     let modifiers: [String]?
     let targetBundleIds: [String]?
     let targetContextId: String?
+    let targetMode: String?
     let timestampMs: Double?
 }
 
@@ -30,6 +31,8 @@ private struct Response: Encodable {
     let fnMonitorAvailable: Bool?
     let error: String?
     let text: String?
+    let targetBundleId: String?
+    let targetContextId: String?
 
     init(
         id: String,
@@ -38,7 +41,9 @@ private struct Response: Encodable {
         version: String? = nil,
         fnMonitorAvailable: Bool? = nil,
         error: String? = nil,
-        text: String? = nil
+        text: String? = nil,
+        targetBundleId: String? = nil,
+        targetContextId: String? = nil
     ) {
         self.id = id
         self.ok = ok
@@ -47,14 +52,15 @@ private struct Response: Encodable {
         self.fnMonitorAvailable = fnMonitorAvailable
         self.error = error
         self.text = text
+        self.targetBundleId = targetBundleId
+        self.targetContextId = targetContextId
     }
 }
 
 private struct BridgeEvent: Encodable {
     let type: String
     let state: String
-    let targetBundleId: String?
-    let targetContextId: String?
+    let targetMode: String
     let timestampMs: Double
 }
 
@@ -439,12 +445,9 @@ private struct ResolvedTarget {
 }
 
 private final class TargetRegistry {
-    private var active: CapturedTarget?
+    private var targets: [String: CapturedTarget] = [:]
 
     func captureFrontmost() -> CapturedTarget? {
-        // A second Fn press ends a continuous session. Keep the original target
-        // until main explicitly releases it, even if another app is frontmost.
-        if let active { return active }
         guard trusted(prompt: false),
               let application = NSWorkspace.shared.frontmostApplication,
               let bundleId = application.bundleIdentifier,
@@ -458,7 +461,7 @@ private final class TargetRegistry {
             return nil
         }
         let captured = CapturedTarget(bundleId: bundleId, pid: pid, element: element)
-        active = captured
+        targets[captured.id] = captured
         return captured
     }
 
@@ -469,22 +472,22 @@ private final class TargetRegistry {
         guard let allowedBundleIds, !allowedBundleIds.isEmpty else {
             return ResolvedTarget(target: nil, element: nil, error: "Missing target allowlist.")
         }
-        guard let active, active.id == contextId else {
+        guard let target = targets[contextId] else {
             return ResolvedTarget(target: nil, element: nil, error: "Captured target has expired.")
         }
-        guard allowedBundleIds.contains(active.bundleId) else {
+        guard allowedBundleIds.contains(target.bundleId) else {
             return ResolvedTarget(target: nil, element: nil, error: "Captured target is not allowlisted.")
         }
-        guard let element = active.resolveElement() else {
-            self.active = nil
+        guard let element = target.resolveElement() else {
+            targets.removeValue(forKey: contextId)
             return ResolvedTarget(target: nil, element: nil, error: "Captured text field is no longer available.")
         }
-        return ResolvedTarget(target: active, element: element, error: nil)
+        return ResolvedTarget(target: target, element: element, error: nil)
     }
 
     func release(contextId: String?) {
-        guard let contextId, active?.id == contextId else { return }
-        active = nil
+        guard let contextId else { return }
+        targets.removeValue(forKey: contextId)
     }
 }
 
@@ -553,6 +556,26 @@ private func handle(_ request: Request) -> Response {
             fnMonitorAvailable: functionKeyMonitorAvailable,
             error: nil
         )
+    case "captureTarget":
+        guard trusted(prompt: false) else {
+            return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
+        }
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
+        }
+        guard let target = targetRegistry.captureFrontmost() else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "The focused editable field could not be pinned.")
+        }
+        return Response(
+            id: request.id,
+            ok: true,
+            trusted: true,
+            version: helperVersion,
+            fnMonitorAvailable: functionKeyMonitorAvailable,
+            error: nil,
+            targetBundleId: target.bundleId,
+            targetContextId: target.id
+        )
     case "insertText":
         guard trusted(prompt: false) else {
             return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
@@ -562,6 +585,15 @@ private func handle(_ request: Request) -> Response {
         }
         guard let text = request.text, !text.isEmpty, text.count <= 10_000 else {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Text insertion payload is invalid.")
+        }
+        if request.targetMode == "live" {
+            guard request.targetContextId == nil, postUnicode(text) else {
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Live text insertion failed.")
+            }
+            return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+        }
+        if request.targetMode == "pinned", request.targetContextId == nil {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Pinned target context is missing.")
         }
         if request.targetContextId != nil {
             let resolved = targetRegistry.resolve(
@@ -581,6 +613,9 @@ private func handle(_ request: Request) -> Response {
                 return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background text insertion failed.")
             }
             return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+        }
+        guard request.targetMode == nil || request.targetMode == "configured" else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Unsupported target mode.")
         }
         if let error = validateForegroundTarget(request.targetBundleIds) {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
@@ -647,6 +682,16 @@ private func handle(_ request: Request) -> Response {
         guard let key = request.key else {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Hotkey dispatch failed.")
         }
+        if request.targetMode == "live" {
+            guard request.targetContextId == nil,
+                  postHotkey(key: key, modifiers: request.modifiers ?? []) else {
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Live hotkey dispatch failed.")
+            }
+            return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
+        }
+        if request.targetMode == "pinned", request.targetContextId == nil {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Pinned target context is missing.")
+        }
         if request.targetContextId != nil {
             let resolved = targetRegistry.resolve(
                 contextId: request.targetContextId,
@@ -671,6 +716,9 @@ private func handle(_ request: Request) -> Response {
             target.hotkeyDidDispatch(key)
             return Response(id: request.id, ok: true, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
         }
+        guard request.targetMode == nil || request.targetMode == "configured" else {
+            return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Unsupported target mode.")
+        }
         if let error = validateForegroundTarget(request.targetBundleIds) {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
         }
@@ -693,9 +741,10 @@ private final class FunctionKeyMonitor {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var pressed = false
-    private let onStateChange: (Bool) -> Void
+    private var pressedTargetMode = "live"
+    private let onStateChange: (Bool, String) -> Void
 
-    init(onStateChange: @escaping (Bool) -> Void) {
+    init(onStateChange: @escaping (Bool, String) -> Void) {
         self.onStateChange = onStateChange
     }
 
@@ -726,7 +775,7 @@ private final class FunctionKeyMonitor {
     func stop() {
         if pressed {
             pressed = false
-            onStateChange(false)
+            onStateChange(false, pressedTargetMode)
         }
         if let runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
@@ -747,8 +796,15 @@ private final class FunctionKeyMonitor {
         guard type == .flagsChanged else { return }
         let next = event.flags.contains(.maskSecondaryFn)
         guard next != pressed else { return }
-        pressed = next
-        onStateChange(next)
+        if next {
+            pressedTargetMode = event.flags.contains(.maskControl) ? "pinned" : "live"
+            pressed = true
+            onStateChange(true, pressedTargetMode)
+        } else {
+            let targetMode = pressedTargetMode
+            pressed = false
+            onStateChange(false, targetMode)
+        }
     }
 
     private static let callback: CGEventTapCallBack = { _, type, event, userInfo in
@@ -771,8 +827,6 @@ private final class LoopbackBridge {
     private let connection: NWConnection
     private var receiveBuffer = Data()
     private var functionKeyMonitor: FunctionKeyMonitor?
-    private var targetBundleId: String?
-    private var targetContextId: String?
     private var becameReady = false
     private var startupWatchdog: DispatchWorkItem?
 
@@ -826,31 +880,18 @@ private final class LoopbackBridge {
     }
 
     private func startFunctionKeyMonitor() {
-        let monitor = FunctionKeyMonitor { [weak self] pressed in
-            self?.sendFunctionKeyState(pressed: pressed)
+        let monitor = FunctionKeyMonitor { [weak self] pressed, targetMode in
+            self?.sendFunctionKeyState(pressed: pressed, targetMode: targetMode)
         }
         functionKeyMonitorAvailable = monitor.start()
         functionKeyMonitor = monitor
     }
 
-    private func sendFunctionKeyState(pressed: Bool) {
-        if pressed {
-            if let target = targetRegistry.captureFrontmost() {
-                targetBundleId = target.bundleId
-                targetContextId = target.id
-            } else {
-                let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                targetBundleId = bundleId.flatMap {
-                    excludedBundleIds.contains($0) ? nil : $0
-                }
-                targetContextId = nil
-            }
-        }
+    private func sendFunctionKeyState(pressed: Bool, targetMode: String) {
         let event = BridgeEvent(
             type: "functionKey",
             state: pressed ? "down" : "up",
-            targetBundleId: targetBundleId,
-            targetContextId: targetContextId,
+            targetMode: targetMode,
             timestampMs: Date().timeIntervalSince1970 * 1_000
         )
         guard let data = encodedLine(event) else { return }

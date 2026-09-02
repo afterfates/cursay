@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { VoiceSnapshot } from "@shared/contracts";
+import type { CaptureTargetMode, VoiceSnapshot } from "@shared/contracts";
 import { formatError, getVoiceApi, isElectronRuntime } from "../api";
 
 export interface MicrophoneBridge {
   level: number;
   error: string | null;
-  start(targetBundleId?: string, targetContextId?: string): Promise<VoiceSnapshot>;
+  start(
+    targetBundleId?: string,
+    targetContextId?: string,
+    targetMode?: CaptureTargetMode,
+  ): Promise<VoiceSnapshot>;
   stop(): Promise<VoiceSnapshot>;
 }
 
@@ -40,7 +44,11 @@ export function useMicrophoneBridge(): MicrophoneBridge {
     activeRef.current = false;
   }, []);
 
-  const start = useCallback((targetBundleId?: string, targetContextId?: string) => enqueue(async () => {
+  const start = useCallback((
+    targetBundleId?: string,
+    targetContextId?: string,
+    targetMode: CaptureTargetMode = "configured",
+  ) => enqueue(async () => {
     if (activeRef.current) return getVoiceApi().getSnapshot();
     setError(null);
     try {
@@ -80,6 +88,7 @@ export function useMicrophoneBridge(): MicrophoneBridge {
       };
       const startPromise = getVoiceApi().start({
         sampleRate: context.sampleRate,
+        targetMode,
         targetBundleId,
         targetContextId,
       });

@@ -28,6 +28,7 @@ export function useCaptureExecutor(
       void microphone.start(
         state.targetBundleId ?? undefined,
         state.targetContextId ?? undefined,
+        state.targetMode ?? "configured",
       ).then(() => {
         api.reportCaptureLifecycle({ sessionId: state.sessionId, status: "active" });
       }).catch((error) => {
@@ -57,5 +58,6 @@ export function useCaptureExecutor(
     state.sessionId,
     state.targetBundleId,
     state.targetContextId,
+    state.targetMode,
   ]);
 }

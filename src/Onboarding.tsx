@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { VoiceSnapshot } from "@shared/contracts";
 import { formatError, getVoiceApi } from "./api";
 
@@ -7,12 +7,54 @@ interface OnboardingProps {
   setSnapshot(snapshot: VoiceSnapshot): void;
 }
 
-const steps = ["WELCOME", "MICROPHONE", "ACCESSIBILITY", "CODEX", "READY"];
+const steps = ["Welcome", "Microphone", "Accessibility", "Codex", "Ready"];
+
+function OnboardingMark() {
+  return (
+    <svg width="26" height="16" viewBox="0 0 48 28" fill="none" aria-hidden="true">
+      <path d="M2 15h5l3-7 5 14 5-17 5 20 5-14 4 8h6" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M43 5v19" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function SetupStatus({ label, ready }: { label: string; ready: boolean }) {
+  return <span className={ready ? "is-ready" : ""}><i />{label}</span>;
+}
+
+function ShortcutCard({
+  kind,
+  title,
+  description,
+  shortcut,
+}: {
+  kind: "follow" | "pin";
+  title: string;
+  description: string;
+  shortcut: ReactNode;
+}) {
+  return (
+    <div className="onboarding-shortcut">
+      <div className={`shortcut-illustration ${kind}`}>
+        <span className="field-outline" />
+        <span className="field-caret" />
+        <span className="motion-line line-one" />
+        <span className="motion-line line-two" />
+        <span className="motion-line line-three" />
+      </div>
+      <div><strong>{title}</strong><p>{description}</p></div>
+      <kbd>{shortcut}</kbd>
+    </div>
+  );
+}
 
 export function Onboarding({ snapshot, setSnapshot }: OnboardingProps) {
-  const step = snapshot.settings.onboardingStep;
+  const step = Math.min(4, Math.max(0, snapshot.settings.onboardingStep));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const microphoneReady = snapshot.microphonePermission === "granted";
+  const accessibilityReady = snapshot.accessibility === "trusted" && snapshot.fnMonitorAvailable;
+  const codexReady = snapshot.auth === "ready";
 
   async function run(action: () => Promise<VoiceSnapshot>) {
     setBusy(true);
@@ -26,157 +68,104 @@ export function Onboarding({ snapshot, setSnapshot }: OnboardingProps) {
     }
   }
 
-  async function finish() {
-    await run(() => getVoiceApi().updateSettings({ onboardingComplete: true }));
+  function goTo(nextStep: number) {
+    void run(() => getVoiceApi().updateSettings({ onboardingStep: nextStep }));
   }
 
-  async function goTo(nextStep: number) {
-    await run(() => getVoiceApi().updateSettings({ onboardingStep: nextStep }));
+  function finish() {
+    void run(() => getVoiceApi().updateSettings({ onboardingComplete: true, onboardingStep: 4 }));
   }
-
-  const permissionReady = snapshot.microphonePermission === "granted";
-  const accessibilityReady = snapshot.accessibility === "trusted" && snapshot.fnMonitorAvailable;
-  const codexReady = snapshot.auth === "ready";
 
   return (
     <main className="onboarding-shell">
-      <aside className="onboarding-rail">
-        <div className="onboarding-brand">
-          <span>V/C</span>
-          <b>CODEX<br />VOICE CONTROL</b>
-        </div>
-        <div className="onboarding-index">
-          <span>FIRST RUN / SETUP</span>
-          <strong>{String(step + 1).padStart(2, "0")} / 05</strong>
-        </div>
-        <ol>
-          {steps.map((label, index) => (
-            <li key={label} className={index === step ? "active" : index < step ? "done" : ""}>
-              <span>0{index + 1}</span>
-              <b>{label}</b>
-            </li>
-          ))}
+      <header className="onboarding-topbar">
+        <div className="onboarding-brand"><OnboardingMark /><strong>Cursay</strong></div>
+        <ol aria-label="Setup progress">
+          {steps.map((label, index) => <li key={label} className={index === step ? "active" : index < step ? "done" : ""}><span>{label}</span></li>)}
         </ol>
-        <div className="onboarding-safety">
-          <span>DEFAULT STATE</span>
-          <b>MICROPHONE / OFF</b>
-          <small>NO AUDIO PLAYBACK</small>
-        </div>
-      </aside>
+      </header>
 
       <section className="onboarding-stage">
-        <header>
-          <span>LOCAL SETUP · USER-CONTROLLED PERMISSIONS</span>
-          <button
-            onClick={() => void finish()}
-            disabled={busy || (step === 2 && !accessibilityReady)}
-          >{step === 2 && !accessibilityReady ? "ACCESS REQUIRED" : "DO THIS LATER"}</button>
-        </header>
-
         {step === 0 && (
-          <div className="onboarding-page welcome-page">
-            <span className="onboarding-kicker">VOICE INPUT / WITHOUT THE BUTTON</span>
-            <h1>SPEAK.<br /><em>PAUSE.</em><br />KEEP GOING.</h1>
-            <p>CODEX 전사 스트림, 정확 일치 음성 명령, macOS 텍스트 입력을 한 로컬 앱에서 설정합니다.</p>
-            <button className="onboarding-primary" onClick={() => void goTo(1)}>
-              BEGIN SETUP <b>↗</b>
-            </button>
+          <div className="onboarding-welcome">
+            <div className="welcome-copy">
+              <span className="onboarding-kicker">VOICE INPUT, WHEREVER YOU TYPE</span>
+              <h1>Say it.<br />It lands.</h1>
+              <p>Cursay writes wherever your cursor is, or keeps one field pinned while you move between applications.</p>
+            </div>
+            <div className="shortcut-explainer">
+              <ShortcutCard kind="follow" title="Follow" description="Moves with your cursor" shortcut="Fn" />
+              <ShortcutCard kind="pin" title="Pin" description="Stays in one field" shortcut={<>Control <span>+</span> Fn</>} />
+            </div>
           </div>
         )}
 
         {step === 1 && (
-          <div className="onboarding-page permission-page">
-            <span className="onboarding-kicker">01 / AUDIO INPUT</span>
-            <h1>MIC /<br />ACCESS.</h1>
-            <div className={`permission-card ${permissionReady ? "ready" : ""}`}>
-              <span>MACOS PERMISSION</span>
-              <strong>{snapshot.microphonePermission.toUpperCase()}</strong>
-              <p>이 단계는 권한만 요청합니다. 녹음·전송·재생은 시작하지 않습니다.</p>
-            </div>
-            <div className="onboarding-actions">
-              <button
-                className="onboarding-primary"
-                disabled={busy || permissionReady}
-                onClick={() => void run(() => getVoiceApi().requestMicrophonePermission())}
-              >{permissionReady ? "MICROPHONE READY" : "REQUEST MICROPHONE"}</button>
-              <button className="onboarding-secondary" onClick={() => void goTo(2)}>CONTINUE</button>
+          <div className="onboarding-permission-page">
+            <span className="onboarding-kicker">STEP 1 · AUDIO INPUT</span>
+            <h1>Let Cursay hear you.</h1>
+            <p>마이크 권한만 요청합니다. 이 단계에서 녹음, 전송, 재생은 시작하지 않습니다.</p>
+            <div className={`permission-panel${microphoneReady ? " is-ready" : ""}`}>
+              <div><span>Microphone</span><strong>{microphoneReady ? "Allowed" : snapshot.microphonePermission}</strong></div>
+              <button disabled={busy || microphoneReady} onClick={() => void run(() => getVoiceApi().requestMicrophonePermission())}>{microphoneReady ? "Ready" : "Request microphone"}</button>
             </div>
           </div>
         )}
 
         {step === 2 && (
-          <div className="onboarding-page permission-page">
-            <span className="onboarding-kicker">02 / TEXT DELIVERY</span>
-            <h1>TYPE /<br />ACCESS.</h1>
-            <div className={`permission-card ${accessibilityReady ? "ready" : ""}`}>
-              <span>CODEX VOICE CONTROL</span>
-              <strong>{snapshot.accessibility.toUpperCase()}</strong>
-              <p>시스템 설정의 손쉬운 사용에는 “Codex Voice Control” 하나만 표시됩니다. 이 도우미 하나가 전역 fn 키를 감지하고, fn을 누른 순간 앞에 있던 앱의 선택된 입력창에만 텍스트와 Return을 보냅니다.</p>
+          <div className="onboarding-permission-page">
+            <span className="onboarding-kicker">STEP 2 · TEXT DELIVERY</span>
+            <h1>Let Cursay type.</h1>
+            <p>손쉬운 사용 도우미가 Fn 단축키를 받고 선택한 입력 위치로 텍스트를 전달합니다. Input Monitoring 권한은 사용하지 않습니다.</p>
+            <div className={`permission-panel${accessibilityReady ? " is-ready" : ""}`}>
+              <div><span>Accessibility helper</span><strong>{accessibilityReady ? "Allowed" : snapshot.accessibility}</strong></div>
+              <button disabled={busy || accessibilityReady} onClick={() => void run(() => getVoiceApi().requestAccessibility())}>{accessibilityReady ? "Ready" : "Request access"}</button>
             </div>
-            <div className="onboarding-action-grid">
-              <button
-                className="onboarding-primary"
-                disabled={busy || accessibilityReady}
-                onClick={() => void run(() => getVoiceApi().requestAccessibility())}
-              >REQUEST ACCESS</button>
-              <button
-                className="onboarding-secondary"
-                onClick={() => void getVoiceApi().openAccessibilitySettings()}
-              >OPEN SYSTEM SETTINGS</button>
-              <button
-                className="onboarding-secondary"
-                disabled={busy}
-                onClick={() => void run(() => getVoiceApi().refreshAccessibility())}
-              >REFRESH STATUS</button>
-              <button
-                className="onboarding-secondary"
-                disabled={busy || !accessibilityReady}
-                onClick={() => void goTo(3)}
-              >CONTINUE</button>
+            <div className="inline-actions">
+              <button onClick={() => void getVoiceApi().openAccessibilitySettings()}>Open System Settings</button>
+              <button disabled={busy} onClick={() => void run(() => getVoiceApi().refreshAccessibility())}>Refresh status</button>
             </div>
           </div>
         )}
 
         {step === 3 && (
-          <div className="onboarding-page permission-page">
-            <span className="onboarding-kicker">03 / TRANSCRIPTION SESSION</span>
-            <h1>CODEX /<br />LINK.</h1>
-            <div className={`permission-card ${codexReady ? "ready" : ""}`}>
-              <span>APP-SERVER AUTH</span>
-              <strong>{snapshot.auth.toUpperCase()}</strong>
-              <p>기존 Codex 로그인을 확인합니다. 토큰은 메모리에만 있고 화면·설정·로그에 저장하지 않습니다.</p>
-            </div>
-            <div className="onboarding-actions">
-              <button
-                className="onboarding-primary"
-                disabled={busy || codexReady}
-                onClick={() => void run(() => getVoiceApi().checkCodexAuth())}
-              >{codexReady ? "CODEX CONNECTED" : "CHECK CODEX SESSION"}</button>
-              <button className="onboarding-secondary" onClick={() => void goTo(4)}>CONTINUE</button>
+          <div className="onboarding-permission-page">
+            <span className="onboarding-kicker">STEP 3 · TRANSCRIPTION</span>
+            <h1>Connect Codex.</h1>
+            <p>기존 Codex 로그인을 확인합니다. 인증 정보는 화면이나 설정 파일에 저장하지 않습니다.</p>
+            <div className={`permission-panel${codexReady ? " is-ready" : ""}`}>
+              <div><span>Codex session</span><strong>{codexReady ? "Connected" : snapshot.auth}</strong></div>
+              <button disabled={busy || codexReady} onClick={() => void run(() => getVoiceApi().checkCodexAuth())}>{codexReady ? "Ready" : "Check connection"}</button>
             </div>
           </div>
         )}
 
         {step === 4 && (
-          <div className="onboarding-page ready-page">
-            <span className="onboarding-kicker">04 / SETUP SUMMARY</span>
-            <h1>READY /<br /><em>WHEN</em> YOU ARE.</h1>
-            <div className="setup-summary">
-              <div><span>MICROPHONE</span><strong>{snapshot.microphonePermission.toUpperCase()}</strong></div>
-              <div><span>ACCESSIBILITY</span><strong>{snapshot.accessibility.toUpperCase()}</strong></div>
-              <div><span>FN MONITOR</span><strong>{snapshot.fnMonitorAvailable ? "ARMED" : "OFFLINE"}</strong></div>
-              <div><span>CODEX SESSION</span><strong>{snapshot.auth.toUpperCase()}</strong></div>
-              <div><span>TAP MODE</span><strong>CONTINUOUS</strong></div>
-              <div><span>HOLD MODE</span><strong>PUSH TO TALK</strong></div>
-            </div>
-            <button className="onboarding-primary finish-button" disabled={busy} onClick={() => void finish()}>
-              OPEN VOICE CONTROL <b>↗</b>
-            </button>
+          <div className="onboarding-ready-page">
+            <OnboardingMark />
+            <span className="onboarding-kicker">SETUP COMPLETE</span>
+            <h1>Ready when you are.</h1>
+            <p><kbd>Fn</kbd> follows the current cursor. <kbd>Control + Fn</kbd> keeps the starting field pinned.</p>
           </div>
         )}
-
-        {error && <div className="onboarding-error">{error}</div>}
       </section>
+
+      <footer className="onboarding-footer">
+        <div className="setup-statuses">
+          <SetupStatus label="Microphone" ready={microphoneReady} />
+          <SetupStatus label="Accessibility" ready={accessibilityReady} />
+          <SetupStatus label="Codex" ready={codexReady} />
+        </div>
+        <div className="onboarding-nav">
+          {step > 0 && step < 4 && <button className="back-button" disabled={busy} onClick={() => goTo(step - 1)}>Back</button>}
+          {step === 0 && <button className="continue-button" disabled={busy} onClick={() => goTo(1)}>Continue</button>}
+          {step === 1 && <button className="continue-button" disabled={busy || !microphoneReady} onClick={() => goTo(2)}>Continue</button>}
+          {step === 2 && <button className="continue-button" disabled={busy || !accessibilityReady} onClick={() => goTo(3)}>Continue</button>}
+          {step === 3 && <button className="continue-button" disabled={busy || !codexReady} onClick={() => goTo(4)}>Continue</button>}
+          {step === 4 && <button className="continue-button" disabled={busy} onClick={finish}>Open Cursay</button>}
+        </div>
+      </footer>
+      {error && <div className="onboarding-error">{error}</div>}
     </main>
   );
 }

@@ -5,12 +5,22 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ASSETS="$ROOT/assets"
 SOURCE="$ASSETS/icon-1024.png"
 ICONSET="$ASSETS/AppIcon.iconset"
+TRAY="$ASSETS/tray-template.png"
+TRAY_RETINA="$ASSETS/tray-template@2x.png"
+TEMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEMP_DIR"' EXIT
 
 mkdir -p "$ASSETS"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 
-swift "$ROOT/scripts/generate-icon.swift" "$SOURCE"
+swift "$ROOT/scripts/generate-icon.swift" \
+  "$TEMP_DIR/icon.png" \
+  "$TEMP_DIR/tray.png" \
+  "$TEMP_DIR/tray@2x.png"
+sips -z 1024 1024 "$TEMP_DIR/icon.png" --out "$SOURCE" >/dev/null
+sips -z 18 18 "$TEMP_DIR/tray.png" --out "$TRAY" >/dev/null
+sips -z 36 36 "$TEMP_DIR/tray@2x.png" --out "$TRAY_RETINA" >/dev/null
 
 make_icon() {
   local pixels="$1"

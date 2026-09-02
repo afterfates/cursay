@@ -22,6 +22,7 @@ export type MicrophonePermissionState =
   | "granted";
 export type OutputMode = "scratch" | "codex";
 export type ProviderMode = "codex-stream" | "local-whisper";
+export type ManagerScreen = "history" | "commands" | "settings";
 
 export interface HotkeyAction {
   type: "hotkey";
@@ -60,6 +61,7 @@ export interface TranscriptEntry {
   createdAt: number;
   stage: "segment" | "final";
   route: "preview" | "scratch" | "inserted" | "command" | "blocked";
+  targetMode?: CaptureTargetMode;
   commandId?: string;
 }
 
@@ -75,8 +77,11 @@ export type TargetBindingInvalidReason =
   | "input-unavailable"
   | null;
 
+export type CaptureTargetMode = "live" | "pinned" | "configured";
+
 export interface PushToTalkEvent {
   state: "down" | "up";
+  targetMode: Exclude<CaptureTargetMode, "configured">;
   targetBundleId: string | null;
   targetContextId: string | null;
   targetDisplayName?: string | null;
@@ -100,6 +105,7 @@ export interface CaptureState {
   revision: number;
   phase: CapturePhase;
   mode: CaptureMode;
+  targetMode: CaptureTargetMode | null;
   targetBundleId: string | null;
   targetContextId: string | null;
   targetDisplayName: string | null;
@@ -148,10 +154,12 @@ export interface VoiceSnapshot {
 export type RendererEvent =
   | { type: "snapshot"; snapshot: VoiceSnapshot }
   | { type: "notice"; message: string }
-  | { type: "capture-state"; state: CaptureState };
+  | { type: "capture-state"; state: CaptureState }
+  | { type: "navigate"; screen: ManagerScreen };
 
 export interface StartListeningRequest {
   sampleRate: number;
+  targetMode?: CaptureTargetMode;
   targetBundleId?: string;
   targetContextId?: string;
 }
@@ -210,7 +218,7 @@ export interface VoiceControlApi {
   requestMicrophonePermission(): Promise<VoiceSnapshot>;
   refreshMicrophonePermission(): Promise<VoiceSnapshot>;
   checkCodexAuth(): Promise<VoiceSnapshot>;
-  showWindow(): Promise<void>;
+  showWindow(screen?: ManagerScreen): Promise<void>;
   onEvent(listener: (event: RendererEvent) => void): () => void;
 }
 

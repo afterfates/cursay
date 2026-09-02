@@ -5,6 +5,7 @@ import { access } from "node:fs/promises";
 import net, { type AddressInfo, type Server, type Socket } from "node:net";
 import type {
   AccessibilityState,
+  CaptureTargetMode,
   CommandDefinition,
   PushToTalkEvent,
 } from "../../shared/contracts.js";
@@ -16,12 +17,15 @@ interface HelperResponse {
   version?: string;
   fnMonitorAvailable?: boolean;
   text?: string;
+  targetBundleId?: string;
+  targetContextId?: string;
   error?: string;
 }
 
 interface HelperBridgeEvent {
   type: "functionKey";
   state: "down" | "up";
+  targetMode?: "live" | "pinned";
   targetBundleId?: string | null;
   targetContextId?: string | null;
   timestampMs: number;
@@ -38,6 +42,7 @@ export function parsePushToTalkBridgeEvent(
   if (
     event.type !== "functionKey" ||
     (event.state !== "down" && event.state !== "up") ||
+    (event.targetMode !== "live" && event.targetMode !== "pinned") ||
     typeof event.timestampMs !== "number" ||
     Math.abs(now - event.timestampMs) > 5_000
   ) {
@@ -53,6 +58,7 @@ export function parsePushToTalkBridgeEvent(
   }
   return {
     state: event.state,
+    targetMode: event.targetMode,
     targetBundleId: typeof event.targetBundleId === "string"
       ? event.targetBundleId.slice(0, 240)
       : null,
@@ -115,10 +121,35 @@ export class ActionBridge extends EventEmitter {
     }
   }
 
+  async captureTarget(): Promise<{
+    targetBundleId: string;
+    targetContextId: string;
+  }> {
+    const response = await this.request({
+      type: "captureTarget",
+      timestampMs: Date.now(),
+    });
+    if (
+      !response.ok ||
+      typeof response.targetBundleId !== "string" ||
+      response.targetBundleId.length === 0 ||
+      response.targetBundleId.length > 240 ||
+      typeof response.targetContextId !== "string" ||
+      !TARGET_CONTEXT_PATTERN.test(response.targetContextId)
+    ) {
+      throw new Error(response.error ?? "The focused field could not be pinned.");
+    }
+    return {
+      targetBundleId: response.targetBundleId,
+      targetContextId: response.targetContextId.toLowerCase(),
+    };
+  }
+
   async insertText(
     text: string,
     targetBundleIds: string[],
     targetContextId?: string,
+    targetMode: CaptureTargetMode = "configured",
   ): Promise<void> {
     if (!text || text.length > 10_000) throw new Error("Text insertion payload is invalid.");
     const response = await this.request({
@@ -126,6 +157,7 @@ export class ActionBridge extends EventEmitter {
       text,
       targetBundleIds,
       targetContextId,
+      targetMode,
       timestampMs: Date.now(),
     });
     if (!response.ok) throw new Error(response.error ?? "Text insertion was blocked.");
@@ -167,6 +199,7 @@ export class ActionBridge extends EventEmitter {
     command: CommandDefinition,
     targetBundleIds = command.targetBundleIds,
     targetContextId?: string,
+    targetMode: CaptureTargetMode = "configured",
   ): Promise<void> {
     const response = await this.request({
       type: "hotkey",
@@ -174,6 +207,7 @@ export class ActionBridge extends EventEmitter {
       modifiers: command.action.modifiers,
       targetBundleIds,
       targetContextId,
+      targetMode,
       timestampMs: Date.now(),
     });
     if (!response.ok) throw new Error(response.error ?? "Voice command was blocked.");

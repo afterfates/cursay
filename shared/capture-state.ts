@@ -23,6 +23,7 @@ export function createInitialCaptureState(): CaptureState {
     revision: 0,
     phase: "idle",
     mode: null,
+    targetMode: null,
     targetBundleId: null,
     targetContextId: null,
     targetDisplayName: null,
@@ -91,6 +92,7 @@ export class CaptureStateMachine {
       return this.commit({
         phase: "idle",
         mode: null,
+        targetMode: null,
         targetBundleId: null,
         targetContextId: null,
         targetDisplayName: null,
@@ -125,6 +127,7 @@ export class CaptureStateMachine {
           return this.commit({
             phase: "error",
             mode: null,
+            targetMode: null,
             targetContextId: null,
             targetBinding: this.state.targetBinding === "none"
               ? "invalid"
@@ -134,6 +137,7 @@ export class CaptureStateMachine {
         return this.commit({
           phase: "idle",
           mode: null,
+          targetMode: null,
           targetBundleId: null,
           targetContextId: null,
           targetDisplayName: null,
@@ -154,6 +158,7 @@ export class CaptureStateMachine {
           return this.commit({
             phase: "error",
             mode: null,
+            targetMode: null,
             targetBundleId: null,
             targetContextId: null,
             error: event.error?.trim() || this.state.error || "Voice capture failed.",
@@ -214,6 +219,7 @@ export class CaptureStateMachine {
       revision: this.state.revision + 1,
       phase: "starting",
       mode,
+      targetMode: event?.targetMode ?? "configured",
       targetBundleId,
       targetContextId,
       targetDisplayName: targetContextId
@@ -241,6 +247,7 @@ export class CaptureStateMachine {
     const changed =
       next.phase !== this.state.phase ||
       next.mode !== this.state.mode ||
+      next.targetMode !== this.state.targetMode ||
       next.targetBundleId !== this.state.targetBundleId ||
       next.targetContextId !== this.state.targetContextId ||
       next.targetDisplayName !== this.state.targetDisplayName ||

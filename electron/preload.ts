@@ -4,6 +4,7 @@ import type {
   CaptureRequest,
   CaptureState,
   CommandDefinition,
+  ManagerScreen,
   RendererEvent,
   SettingsPatch,
   StartListeningRequest,
@@ -41,7 +42,8 @@ const api: VoiceControlApi = {
   refreshMicrophonePermission: () =>
     ipcRenderer.invoke("voice:refresh-microphone") as Promise<VoiceSnapshot>,
   checkCodexAuth: () => ipcRenderer.invoke("voice:check-auth") as Promise<VoiceSnapshot>,
-  showWindow: () => ipcRenderer.invoke("voice:show-window") as Promise<void>,
+  showWindow: (screen?: ManagerScreen) =>
+    ipcRenderer.invoke("voice:show-window", screen) as Promise<void>,
   onEvent: (listener: (event: RendererEvent) => void) => {
     const wrapped = (_event: Electron.IpcRendererEvent, payload: RendererEvent) => listener(payload);
     ipcRenderer.on("voice:event", wrapped);

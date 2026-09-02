@@ -18,6 +18,7 @@ import type {
   CommandDefinition,
   DictationPrepareRequest,
   DictationTransportFailureCode,
+  ManagerScreen,
   SettingsPatch,
   VoiceSnapshot,
   MicrophonePermissionState,
@@ -31,6 +32,7 @@ import { LoginLaunchAgent } from "./services/LoginLaunchAgent.js";
 import { CaptureCoordinator } from "./services/CaptureCoordinator.js";
 
 let mainWindow: BrowserWindow | null = null;
+let popoverWindow: BrowserWindow | null = null;
 let pushToTalkOverlay: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let controller: VoiceController | null = null;
@@ -39,20 +41,21 @@ let loginLaunchAgent: LoginLaunchAgent | null = null;
 let quitting = false;
 const captureCoordinator = new CaptureCoordinator();
 const captureTargetContexts = new Map<number, string>();
+let pushToTalkOperation: Promise<void> = Promise.resolve();
 let overlayHideTimer: NodeJS.Timeout | null = null;
 let overlayMicrophoneLevel = 0;
 
 const OVERLAY_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
-*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}
-body{display:grid;place-items:center}.pill{display:flex;align-items:center;justify-content:center;width:92px;height:34px;border:1px solid rgba(255,255,255,.32);border-radius:17px;background:rgba(0,0,0,.90);box-shadow:0 8px 24px rgba(0,0,0,.28);backdrop-filter:blur(18px);transform:translateZ(0)}
-.wave{display:flex;width:38px;height:18px;align-items:center;justify-content:flex-start;gap:2px}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:999px;background:rgba(255,255,255,.82);opacity:.58;transition:height 50ms linear,opacity 80ms linear,background-color 160ms ease}
-.status{display:none;color:#f2d18b;font:700 8px/1 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:.08em}.processing .wave{display:none}.processing .status{display:block}
-.continuous .bar{background:#8fc7ff}.processing .bar{height:4px!important;background:#f2d18b;animation:process .75s ease-in-out infinite}.processing .bar:nth-child(2n){animation-delay:.12s}.processing .bar:nth-child(3n){animation-delay:.24s}.done .bar{height:4px!important;background:#9de2b0;animation:none}.error .bar{height:4px!important;background:#ff8f86;animation:none}
-@keyframes process{0%,100%{opacity:.3;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
-</style></head><body><div id="pill" class="pill listening" role="status" aria-label="listening"><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><span class="status">CORRECTING</span></div>
-<script>(function(){var pill=document.getElementById('pill');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='listening';var noiseFloor=.015;function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.58'})}window.setOverlayState=function(value){var previous=mode;mode=value.mode;pill.className='pill '+mode;pill.setAttribute('aria-label',mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=mode==='listening'||mode==='continuous';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if(mode!=='listening'&&mode!=='continuous')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(16*sample))+'px';bar.style.opacity=String(.58+.42*sample)})};reset()})();</script></body></html>`;
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}body{display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif}
+.pill{display:flex;width:246px;height:34px;align-items:center;gap:10px;padding:0 9px 0 11px;color:#f7f1e8;border:1px solid rgba(255,255,255,.16);border-radius:9px;background:rgba(32,30,26,.96);box-shadow:0 8px 24px rgba(32,26,20,.25);backdrop-filter:blur(16px);transform:translateZ(0)}
+.wave{display:flex;width:36px;height:17px;align-items:center;gap:2px;padding-right:9px;border-right:1px solid rgba(255,255,255,.15)}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:2px;background:#e76452;opacity:.72;transition:height 50ms linear,opacity 80ms linear}
+.copy{display:flex;min-width:0;flex:1;align-items:baseline;gap:5px;white-space:nowrap}.mode{font-size:9px;font-weight:650}.detail{overflow:hidden;color:rgba(247,241,232,.58);font-size:8px;text-overflow:ellipsis}.key{display:flex;height:19px;align-items:center;padding:0 6px;color:rgba(247,241,232,.75);border:1px solid rgba(255,255,255,.18);border-radius:5px;font-size:7.5px;white-space:nowrap}
+.status{display:none;min-width:0;flex:1;color:#f0b8aa;font-size:8.5px;font-weight:650}.processing .copy{display:none}.processing .status{display:block}.processing .key{display:none}.processing .bar{height:4px!important;animation:process .75s ease-in-out infinite}.processing .bar:nth-child(2n){animation-delay:.12s}.done .bar{height:4px!important;background:#75b17d}.error .bar{height:4px!important;background:#ef8a7d}
+@keyframes process{0%,100%{opacity:.35;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
+</style></head><body><div id="pill" class="pill listening" role="status" aria-label="Listening"><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><div class="copy"><span id="mode" class="mode">Follow</span><span>·</span><span id="detail" class="detail">Current cursor</span></div><span class="status">Refining your words…</span><span id="key" class="key">Fn</span></div>
+<script>(function(){var pill=document.getElementById('pill');var modeLabel=document.getElementById('mode');var detail=document.getElementById('detail');var key=document.getElementById('key');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='listening';var noiseFloor=.015;function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.72'})}window.setOverlayState=function(value){var previous=mode;mode=value.mode;var pinned=value.targetMode==='pinned';modeLabel.textContent=pinned?'Pin':'Follow';detail.textContent=pinned?'Pinned field':'Current cursor';key.textContent=pinned?'Control + Fn':'Fn';pill.className='pill '+mode;pill.setAttribute('aria-label',(pinned?'Pin':'Follow')+' '+mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=mode==='listening'||mode==='continuous';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if(mode!=='listening'&&mode!=='continuous')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(15*sample))+'px';bar.style.opacity=String(.72+.28*sample)})};reset()})();</script></body></html>`;
 
 function getHelperAppPath(): string {
   const bundle = "Codex Voice Control.app";
@@ -86,7 +89,7 @@ function broadcast(snapshot: VoiceSnapshot): void {
     (capture.phase === "starting" || capture.phase === "active")
   ) {
     clearOverlayHideTimer();
-    renderPushToTalkOverlay({ mode: "processing" }, capture);
+    renderPushToTalkOverlay({ mode: "processing", targetMode: capture.targetMode }, capture);
   } else {
     updateCaptureOverlay(capture);
   }
@@ -95,7 +98,7 @@ function broadcast(snapshot: VoiceSnapshot): void {
 
 function createPushToTalkOverlay(): void {
   pushToTalkOverlay = new BrowserWindow({
-    width: 108,
+    width: 262,
     height: 50,
     show: false,
     frame: false,
@@ -134,6 +137,7 @@ function positionPushToTalkOverlay(): void {
 
 function renderPushToTalkOverlay(value: {
   mode: "listening" | "continuous" | "processing" | "done" | "error";
+  targetMode?: CaptureState["targetMode"];
 }, expected: CaptureState): void {
   const overlay = pushToTalkOverlay;
   if (!overlay || overlay.isDestroyed()) return;
@@ -149,7 +153,10 @@ function renderPushToTalkOverlay(value: {
     }
     positionPushToTalkOverlay();
     void overlay.webContents.executeJavaScript(
-      `window.setOverlayState(${JSON.stringify(value)})`,
+      `window.setOverlayState(${JSON.stringify({
+        ...value,
+        targetMode: value.targetMode ?? expected.targetMode,
+      })})`,
       true,
     );
     overlay.showInactive();
@@ -203,8 +210,42 @@ function hidePushToTalkOverlayAfter(milliseconds: number, expected: CaptureState
 }
 
 function handlePushToTalk(event: PushToTalkEvent): void {
-  if (!controller?.getSnapshot().settings.onboardingComplete) return;
-  captureCoordinator.handlePushToTalk(event);
+  const run = async () => {
+    if (!controller?.getSnapshot().settings.onboardingComplete) return;
+    let preparedEvent = event;
+    const capture = captureCoordinator.getState();
+    if (
+      event.state === "down" &&
+      event.targetMode === "pinned" &&
+      (capture.phase === "idle" || capture.phase === "error")
+    ) {
+      try {
+        const target = await actionBridge?.captureTarget();
+        const latest = captureCoordinator.getState();
+        if (
+          target &&
+          (latest.phase === "idle" || latest.phase === "error")
+        ) {
+          preparedEvent = {
+            ...event,
+            ...target,
+            targetBinding: "foreground",
+          };
+        } else if (target) {
+          await actionBridge?.releaseTarget(target.targetContextId);
+        }
+      } catch {
+        preparedEvent = {
+          ...event,
+          targetBundleId: null,
+          targetContextId: null,
+        };
+      }
+    }
+    captureCoordinator.handlePushToTalk(preparedEvent);
+  };
+  const current = pushToTalkOperation.then(run, run);
+  pushToTalkOperation = current.catch(() => undefined);
 }
 
 function updateCaptureOverlay(state: CaptureState): void {
@@ -218,18 +259,19 @@ function updateCaptureOverlay(state: CaptureState): void {
   if (state.phase === "starting" || state.phase === "active") {
     renderPushToTalkOverlay({
       mode: state.mode === "fn-continuous" ? "continuous" : "listening",
+      targetMode: state.targetMode,
     }, state);
     return;
   }
 
   overlayMicrophoneLevel = 0;
   if (state.phase === "stopping") {
-    renderPushToTalkOverlay({ mode: state.error ? "error" : "processing" }, state);
+    renderPushToTalkOverlay({ mode: state.error ? "error" : "processing", targetMode: state.targetMode }, state);
     hidePushToTalkOverlayAfter(5_000, state);
     return;
   }
 
-  renderPushToTalkOverlay({ mode: "error" }, state);
+  renderPushToTalkOverlay({ mode: "error", targetMode: state.targetMode }, state);
   hidePushToTalkOverlayAfter(3_500, state);
 }
 
@@ -237,7 +279,9 @@ function broadcastCaptureState(state: CaptureState): void {
   if (state.targetContextId) {
     captureTargetContexts.set(state.sessionId, state.targetContextId);
   }
-  mainWindow?.webContents.send("voice:event", { type: "capture-state", state });
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send("voice:event", { type: "capture-state", state });
+  }
   updateCaptureOverlay(state);
   if (controller) updateTray(controller.getSnapshot(), state);
 }
@@ -268,31 +312,37 @@ async function acceptCaptureLifecycle(value: CaptureLifecycleEvent): Promise<voi
 
 function updateTray(snapshot: VoiceSnapshot, capture: CaptureState): void {
   if (!tray) return;
-  const title =
-    capture.phase === "active" && snapshot.phase === "speech"
-      ? "VOICE •"
-      : capture.phase === "starting" || capture.phase === "active" || capture.phase === "stopping"
-        ? "VOICE"
-        : "V";
-  tray.setTitle(title);
-  tray.setToolTip(`Codex Voice Control — ${capture.phase}`);
+  tray.setTitle("");
+  const target = capture.targetMode === "pinned" ? "Pin" : "Follow";
+  const state = capture.phase === "idle" ? "Ready" : `${target} · ${capture.phase}`;
+  tray.setToolTip(`Cursay — ${state}${snapshot.phase === "speech" ? " · speech" : ""}`);
 }
 
-function showWindow(): void {
+function showWindow(screenName: ManagerScreen = "history"): void {
   if (!mainWindow) return;
+  popoverWindow?.hide();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+  const sendNavigation = () => mainWindow?.webContents.send("voice:event", {
+    type: "navigate",
+    screen: screenName,
+  });
+  if (mainWindow.webContents.isLoadingMainFrame()) {
+    mainWindow.webContents.once("did-finish-load", sendNavigation);
+  } else {
+    sendNavigation();
+  }
 }
 
 async function createWindow(showOnReady: boolean): Promise<void> {
   mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 860,
-    minWidth: 980,
-    minHeight: 680,
-    backgroundColor: "#080907",
-    title: "Codex Voice Control",
+    width: 1120,
+    height: 760,
+    minWidth: 840,
+    minHeight: 620,
+    backgroundColor: "#fbf8f1",
+    title: "Cursay",
     show: false,
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 18, y: 17 },
@@ -314,40 +364,137 @@ async function createWindow(showOnReady: boolean): Promise<void> {
   });
 
   const developmentUrl = process.env.VITE_DEV_SERVER_URL;
-  if (developmentUrl) await mainWindow.loadURL(developmentUrl);
-  else await mainWindow.loadFile(path.join(app.getAppPath(), "dist", "index.html"));
+  if (developmentUrl) {
+    const managerUrl = new URL(developmentUrl);
+    managerUrl.searchParams.set("surface", "manager");
+    await mainWindow.loadURL(managerUrl.toString());
+  } else {
+    await mainWindow.loadFile(path.join(app.getAppPath(), "dist", "index.html"), {
+      query: { surface: "manager" },
+    });
+  }
   if (showOnReady) mainWindow.show();
 }
 
+function positionPopover(): void {
+  if (!tray || !popoverWindow) return;
+  const trayBounds = tray.getBounds();
+  const display = screen.getDisplayNearestPoint({
+    x: Math.round(trayBounds.x + trayBounds.width / 2),
+    y: Math.round(trayBounds.y + trayBounds.height / 2),
+  });
+  const [width, height] = popoverWindow.getSize();
+  const centerX = trayBounds.x + trayBounds.width / 2;
+  const preferredY = trayBounds.y + trayBounds.height + 6;
+  const x = Math.round(Math.max(
+    display.workArea.x + 8,
+    Math.min(centerX - width / 2, display.workArea.x + display.workArea.width - width - 8),
+  ));
+  const y = preferredY + height <= display.workArea.y + display.workArea.height
+    ? Math.round(preferredY)
+    : Math.round(trayBounds.y - height - 6);
+  popoverWindow.setPosition(x, y, false);
+}
+
+function showPopover(): void {
+  if (!popoverWindow) return;
+  positionPopover();
+  popoverWindow.show();
+  popoverWindow.focus();
+}
+
+function togglePopover(): void {
+  if (!popoverWindow) return;
+  if (popoverWindow.isVisible()) popoverWindow.hide();
+  else showPopover();
+}
+
+async function createPopoverWindow(): Promise<void> {
+  popoverWindow = new BrowserWindow({
+    width: 360,
+    height: 438,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    title: "Cursay",
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: true,
+    webPreferences: {
+      preload: path.join(app.getAppPath(), "dist-electron", "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      devTools: !app.isPackaged,
+    },
+  });
+  popoverWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  popoverWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+  popoverWindow.on("blur", () => {
+    if (!popoverWindow?.webContents.isDevToolsOpened()) popoverWindow?.hide();
+  });
+
+  const developmentUrl = process.env.VITE_DEV_SERVER_URL;
+  if (developmentUrl) {
+    const popoverUrl = new URL(developmentUrl);
+    popoverUrl.searchParams.set("surface", "popover");
+    await popoverWindow.loadURL(popoverUrl.toString());
+  } else {
+    await popoverWindow.loadFile(path.join(app.getAppPath(), "dist", "index.html"), {
+      query: { surface: "popover" },
+    });
+  }
+}
+
+function createTrayIcon(): Electron.NativeImage {
+  const iconPath = path.join(app.getAppPath(), "assets", "tray-template.png");
+  const icon = nativeImage.createFromPath(iconPath);
+  if (!icon.isEmpty()) {
+    icon.setTemplateImage(true);
+    return icon;
+  }
+  const fallback = nativeImage.createFromNamedImage("NSActionTemplate");
+  fallback.setTemplateImage(true);
+  return fallback;
+}
+
+function trayMenu(): Menu {
+  const capture = captureCoordinator.getState();
+  return Menu.buildFromTemplate([
+    { label: "Open Cursay", click: () => showWindow("history") },
+    { label: "Settings…", click: () => showWindow("settings") },
+    {
+      label: "Stop Dictation",
+      enabled: capture.phase !== "idle" && capture.phase !== "error",
+      click: () => captureCoordinator.request("stop"),
+    },
+    { type: "separator" },
+    {
+      label: "Quit Cursay",
+      click: () => {
+        quitting = true;
+        app.quit();
+      },
+    },
+  ]);
+}
+
 function createTray(): void {
-  const icon = nativeImage.createFromNamedImage("NSStatusAvailable");
-  icon.setTemplateImage(true);
-  tray = new Tray(icon);
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: "Open Voice Control", click: showWindow },
-      {
-        label: "Stop Listening",
-        click: () => captureCoordinator.request("stop"),
-      },
-      { type: "separator" },
-      {
-        label: "Quit",
-        click: () => {
-          quitting = true;
-          app.quit();
-        },
-      },
-    ]),
-  );
-  tray.on("click", showWindow);
+  tray = new Tray(createTrayIcon());
+  tray.on("click", togglePopover);
+  tray.on("right-click", () => tray?.popUpContextMenu(trayMenu()));
 }
 
 function registerIpc(): void {
   ipcMain.handle("voice:get-snapshot", () => controller?.getSnapshot());
   ipcMain.handle("voice:get-capture-state", () => captureCoordinator.getState());
   ipcMain.handle("voice:request-capture", (event, action: CaptureRequest) => {
-    assertMainRenderer(event);
+    assertProductRenderer(event);
     if (action !== "start" && action !== "stop") {
       throw new Error("Invalid capture request.");
     }
@@ -378,12 +525,16 @@ function registerIpc(): void {
   });
   ipcMain.handle("voice:prepare-dictation", async (event, request: DictationPrepareRequest) => {
     assertMainRenderer(event);
-    if (!controller) throw new Error("Voice Control is not ready.");
+    if (!controller) throw new Error("Cursay is not ready.");
     if (
       !request ||
       typeof request.sampleRate !== "number" ||
       typeof request.forceRefresh !== "boolean" ||
       typeof request.rollover !== "boolean" ||
+      (request.targetMode !== undefined &&
+        request.targetMode !== "live" &&
+        request.targetMode !== "pinned" &&
+        request.targetMode !== "configured") ||
       (request.targetBundleId !== undefined && typeof request.targetBundleId !== "string") ||
       (request.targetContextId !== undefined &&
         (typeof request.targetContextId !== "string" ||
@@ -443,7 +594,7 @@ function registerIpc(): void {
     );
   });
   ipcMain.handle("voice:request-microphone", async () => {
-    if (!controller) throw new Error("Voice Control is not ready.");
+    if (!controller) throw new Error("Cursay is not ready.");
     if (process.platform === "darwin") await systemPreferences.askForMediaAccess("microphone");
     return controller.setMicrophonePermission(getMicrophonePermission());
   });
@@ -451,7 +602,12 @@ function registerIpc(): void {
     controller?.setMicrophonePermission(getMicrophonePermission()),
   );
   ipcMain.handle("voice:check-auth", () => controller?.checkCodexAuth());
-  ipcMain.handle("voice:show-window", () => showWindow());
+  ipcMain.handle("voice:show-window", (event, screenName?: ManagerScreen) => {
+    assertProductRenderer(event);
+    const allowed: ManagerScreen[] = ["history", "commands", "settings"];
+    const destination = screenName && allowed.includes(screenName) ? screenName : "history";
+    showWindow(destination);
+  });
 }
 
 function assertMainRenderer(
@@ -462,12 +618,26 @@ function assertMainRenderer(
   }
 }
 
+function assertProductRenderer(
+  event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent,
+): void {
+  const senderId = event.sender.id;
+  const trusted = [mainWindow, popoverWindow].some(
+    (window) => window && !window.isDestroyed() && window.webContents.id === senderId,
+  );
+  if (!trusted) throw new Error("Cursay IPC is restricted to product renderers.");
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
 else {
-  app.on("second-instance", showWindow);
+  app.on("second-instance", () => {
+    if (controller?.getSnapshot().settings.onboardingComplete) showPopover();
+    else showWindow("settings");
+  });
   app.whenReady().then(async () => {
-    app.setName("Codex Voice Control");
+    app.setName("Cursay");
+    app.setPath("userData", path.join(app.getPath("appData"), "codex-voice-control"));
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
       const mediaTypes = "mediaTypes" in details ? details.mediaTypes : [];
       callback(permission === "media" && mediaTypes?.includes("audio") === true);
@@ -480,6 +650,8 @@ else {
       const actualLoginState = await loginLaunchAgent.isEnabled();
       if (settingsStore.get().launchAtLogin !== actualLoginState) {
         await settingsStore.patch({ launchAtLogin: actualLoginState });
+      } else if (actualLoginState) {
+        await loginLaunchAgent.setEnabled(true, getPackagedAppPath());
       }
     }
     const authBroker = new CodexAuthBroker();
@@ -493,15 +665,21 @@ else {
 
     registerIpc();
     const openedAtLogin = process.argv.includes("--launched-at-login");
-    await createWindow(!openedAtLogin);
+    const onboardingComplete = controller.getSnapshot().settings.onboardingComplete;
+    await createWindow(!openedAtLogin && !onboardingComplete);
     createPushToTalkOverlay();
     createTray();
+    await createPopoverWindow();
     broadcast(controller.getSnapshot());
     broadcastCaptureState(captureCoordinator.getState());
+    if (!openedAtLogin && onboardingComplete) showPopover();
   });
 }
 
-app.on("activate", showWindow);
+app.on("activate", () => {
+  if (controller?.getSnapshot().settings.onboardingComplete) showPopover();
+  else showWindow("settings");
+});
 app.on("before-quit", () => {
   quitting = true;
   void controller?.dispose();

@@ -2,15 +2,32 @@ import { describe, expect, it } from "vitest";
 import { parsePushToTalkBridgeEvent } from "../electron/services/ActionBridge";
 
 describe("push-to-talk bridge event", () => {
+  it("accepts the mode-only event emitted by the native Fn monitor", () => {
+    expect(parsePushToTalkBridgeEvent({
+      type: "functionKey",
+      state: "down",
+      targetMode: "live",
+      timestampMs: 10_000,
+    }, 10_000)).toEqual({
+      state: "down",
+      targetMode: "live",
+      targetBundleId: null,
+      targetContextId: null,
+      timestampMs: 10_000,
+    });
+  });
+
   it("accepts a fresh function-key event and preserves the captured target", () => {
     expect(parsePushToTalkBridgeEvent({
       type: "functionKey",
       state: "down",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "123e4567-e89b-42d3-a456-426614174000",
       timestampMs: 10_000,
     }, 12_000)).toEqual({
       state: "down",
+      targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "123e4567-e89b-42d3-a456-426614174000",
       timestampMs: 10_000,
@@ -21,19 +38,29 @@ describe("push-to-talk bridge event", () => {
     expect(parsePushToTalkBridgeEvent({
       type: "functionKey",
       state: "down",
+      targetMode: "live",
       targetContextId: null,
       timestampMs: 1_000,
     }, 7_001)).toBeNull();
     expect(parsePushToTalkBridgeEvent({
       type: "functionKey",
       state: "pressed",
+      targetMode: "live",
       targetContextId: null,
       timestampMs: 10_000,
     }, 10_000)).toBeNull();
     expect(parsePushToTalkBridgeEvent({
       type: "functionKey",
       state: "down",
+      targetMode: "pinned",
       targetContextId: "not-a-context",
+      timestampMs: 10_000,
+    }, 10_000)).toBeNull();
+    expect(parsePushToTalkBridgeEvent({
+      type: "functionKey",
+      state: "down",
+      targetMode: "configured",
+      targetContextId: null,
       timestampMs: 10_000,
     }, 10_000)).toBeNull();
   });
