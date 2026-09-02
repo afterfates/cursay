@@ -2,6 +2,8 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_SETTINGS,
+  POST_EDIT_MODELS,
+  POST_EDIT_REASONING_EFFORTS,
   type AppSettings,
   type CommandDefinition,
   type SettingsPatch,
@@ -69,6 +71,12 @@ function parseSettings(value: unknown): AppSettings {
     ),
     persistTranscriptHistory: input.persistTranscriptHistory === true,
     launchAtLogin: input.launchAtLogin === true,
+    postEditEnabled: input.postEditEnabled === true,
+    postEditModel: POST_EDIT_MODELS.find((model) => model === input.postEditModel) ??
+      defaults.postEditModel,
+    postEditReasoningEffort: POST_EDIT_REASONING_EFFORTS.find(
+      (effort) => effort === input.postEditReasoningEffort,
+    ) ?? defaults.postEditReasoningEffort,
     onboardingComplete: input.onboardingComplete === true,
     onboardingStep: Math.max(0, Math.min(4, Math.round(Number(input.onboardingStep) || 0))),
     commands: commands.length > 0 ? commands : defaults.commands,

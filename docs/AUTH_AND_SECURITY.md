@@ -15,7 +15,7 @@ Lifecycle:
 
 Only `CodexAuthBroker` and the sandboxed preload's `RendererDictationTransport` may handle the raw token. One restricted main-renderer IPC response carries the WebSocket protocol tuple into the preload's isolated world because Chromium must construct the socket. The page world, `window.voiceControl`, snapshots, settings, diagnostics, and logs never receive it. Packaged builds disable renderer DevTools and block navigation/new windows.
 
-Transcript post-edit sends one stateless HTTP request directly to `https://chatgpt.com/backend-api/codex/responses`. It sets `store: false`, sends no thread/session/previous-response identifier, and reads the structured result from the SSE response. The only app field consumed is `correctedText`; the schema is non-strict so unrelated model fields are allowed and ignored.
+Optional live utterance refinement sends a stateless HTTP request directly to `https://chatgpt.com/backend-api/codex/responses`. It sets `store: false`, sends no thread/session/previous-response identifier, and reads the structured result from the SSE response. A stable segment starts the request speculatively and its matching final reuses it. The only result field consumed is `correctedText`; the schema is non-strict so unrelated model fields are ignored. Captured editor text is bounded reference context only and is never replaced wholesale.
 
 ## Logging rules
 

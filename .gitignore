@@ -3,7 +3,7 @@ node_modules/
 dist/
 dist-electron/
 release/
-release-staging-*/
+release-*/
 native/build/
 assets/AppIcon.iconset/
 assets/icon-1024.png

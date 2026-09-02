@@ -2,7 +2,10 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { VoiceController } from "../electron/services/VoiceController";
 import type { ActionBridge } from "../electron/services/ActionBridge";
-import type { CodexAuthBroker } from "../electron/services/CodexAuthBroker";
+import {
+  PostEditTimeoutError,
+  type CodexAuthBroker,
+} from "../electron/services/CodexAuthBroker";
 import type { SettingsStore } from "../electron/services/SettingsStore";
 import {
   DEFAULT_SETTINGS,
@@ -16,6 +19,7 @@ class FakeSettingsStore {
   private settings: AppSettings = {
     ...structuredClone(DEFAULT_SETTINGS),
     onboardingComplete: true,
+    postEditEnabled: false,
     commands: [{
       ...structuredClone(DEFAULT_SETTINGS.commands[0]),
       phrases: ["enter", "엔터"],
@@ -39,14 +43,32 @@ class FakeSettingsStore {
 
 class FakeAuthBroker extends EventEmitter {
   readonly postEdited: string[] = [];
+  readonly contexts: string[] = [];
+  readonly refinementOptions: Array<{ model: string | undefined; effort: string | undefined }> = [];
   correctedText: string | null = null;
+  postEditError: Error | null = null;
+  postEditHandler: ((
+    text: string,
+    signal?: AbortSignal,
+    contextText?: string,
+  ) => Promise<string>) | null = null;
 
   async getToken(): Promise<string> {
     return "test-token";
   }
 
-  async postEdit(text: string): Promise<string> {
+  async postEdit(
+    text: string,
+    signal?: AbortSignal,
+    contextText = "",
+    model?: string,
+    effort?: string,
+  ): Promise<string> {
     this.postEdited.push(text);
+    this.contexts.push(contextText);
+    this.refinementOptions.push({ model, effort });
+    if (this.postEditHandler) return this.postEditHandler(text, signal, contextText);
+    if (this.postEditError) throw this.postEditError;
     return this.correctedText ?? text;
   }
 
@@ -54,6 +76,7 @@ class FakeAuthBroker extends EventEmitter {
 }
 
 class FakeActionBridge extends EventEmitter {
+  readonly events: string[] = [];
   readonly inserted: string[] = [];
   readonly replaced: string[] = [];
   readonly executed: string[] = [];
@@ -90,6 +113,7 @@ class FakeActionBridge extends EventEmitter {
     targetContextId?: string,
     targetMode: CaptureTargetMode = "configured",
   ): Promise<void> {
+    this.events.push(`execute:${command.id}`);
     this.executed.push(command.id);
     this.targetContexts.push(targetContextId);
     this.targetModes.push(targetMode);
@@ -97,10 +121,12 @@ class FakeActionBridge extends EventEmitter {
   }
 
   async readText(): Promise<string> {
+    this.events.push("read");
     return this.readValue;
   }
 
   async replaceText(text: string): Promise<void> {
+    this.events.push(`replace:${text}`);
     this.replaced.push(text);
     this.readValue = text;
   }
@@ -140,23 +166,230 @@ async function createController(
 }
 
 describe("VoiceController segment commands", () => {
-  it("post-edits the captured field before pressing Return", async () => {
+  it("sends Return directly when context correction is disabled", async () => {
     const { controller, actions, auth } = await createController();
-    actions.readValue = "Typeless를 쓰는데 타임리스 입력이 멈췄어";
-    auth.correctedText = "Typeless를 쓰는데 Typeless 입력이 멈췄어";
+    await controller.updateSettings({ postEditEnabled: false });
+    actions.readValue = "보정하지 않을 입력";
 
     await controller.acceptDictationEvent({
       type: "transcript.segment",
       sequence_no: 1,
-      utterance_id: "utterance-post-edit",
+      utterance_id: "utterance-direct-return",
       revision: 1,
       text: "엔터",
     });
 
-    expect(auth.postEdited).toEqual(["Typeless를 쓰는데 타임리스 입력이 멈췄어"]);
-    expect(actions.replaced).toEqual(["Typeless를 쓰는데 Typeless 입력이 멈췄어"]);
+    expect(auth.postEdited).toEqual([]);
+    expect(actions.replaced).toEqual([]);
     expect(actions.executed).toEqual(["codex-send"]);
-    expect(controller.getSnapshot().postProcessing).toBe(false);
+    expect(actions.events).toEqual(["execute:codex-send"]);
+    expect(controller.getSnapshot()).toMatchObject({
+      postProcessing: false,
+      postProcessingState: "idle",
+      settings: { postEditEnabled: false },
+    });
+  });
+
+  it("primes Luna on a segment and inserts the corrected final exactly once", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: true });
+    actions.readValue = "앞에서 Typeless라고 이미 쓴 문장";
+    auth.correctedText = "Typeless 입력이 멈췄어";
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-live-refine",
+      revision: 1,
+      text: "타임리스 입력이 멈췄어",
+    });
+
+    expect(actions.inserted).toEqual([]);
+    expect(actions.replaced).toEqual([]);
+
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 2,
+      utterance_id: "utterance-live-refine",
+      revision: 1,
+      text: "타임리스 입력이 멈췄어",
+    });
+
+    expect(auth.postEdited).toEqual(["타임리스 입력이 멈췄어"]);
+    expect(auth.contexts).toEqual(["앞에서 Typeless라고 이미 쓴 문장"]);
+    expect(actions.inserted).toEqual(["Typeless 입력이 멈췄어 "]);
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual([]);
+  });
+
+  it("uses the Refine model and effort selected in Settings", async () => {
+    const { controller, auth } = await createController();
+    await controller.updateSettings({
+      postEditEnabled: true,
+      postEditModel: "gpt-5.6-terra",
+      postEditReasoningEffort: "high",
+    });
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-configured-refine",
+      revision: 1,
+      text: "설정 전달 확인",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 2,
+      utterance_id: "utterance-configured-refine",
+      revision: 1,
+      text: "설정 전달 확인",
+    });
+
+    expect(auth.refinementOptions).toEqual([{
+      model: "gpt-5.6-terra",
+      effort: "high",
+    }]);
+  });
+
+  it("falls back to one raw insertion when live correction fails", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: true });
+    auth.postEditError = new Error("live correction unavailable");
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-live-fallback",
+      revision: 1,
+      text: "원본 입력",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 2,
+      utterance_id: "utterance-live-fallback",
+      revision: 1,
+      text: "원본 입력",
+    });
+
+    expect(actions.inserted).toEqual(["원본 입력 "]);
+    expect(actions.replaced).toEqual([]);
+    expect(controller.getSnapshot().error).toBe(
+      "live correction unavailable Raw transcript was inserted.",
+    );
+  });
+
+  it("falls back to raw text after the short live-correction deadline", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: true });
+    auth.postEditHandler = async () => {
+      throw new PostEditTimeoutError();
+    };
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-live-timeout",
+      revision: 1,
+      text: "시간 초과 입력",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 2,
+      utterance_id: "utterance-live-timeout",
+      revision: 1,
+      text: "시간 초과 입력",
+    });
+
+    expect(actions.inserted).toEqual(["시간 초과 입력 "]);
+    expect(actions.executed).toEqual([]);
+    expect(controller.getSnapshot().error).toBe(
+      "Live correction exceeded 4 seconds. Raw transcript was inserted.",
+    );
+  });
+
+  it("sends an exact Return command directly without whole-field post-edit", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: true });
+    actions.readValue = "절대로 전체 교체하면 안 되는 입력";
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-direct-refined-return",
+      revision: 1,
+      text: "엔터",
+    });
+
+    expect(auth.postEdited).toEqual([]);
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.events).toEqual(["execute:codex-send"]);
+  });
+
+  it("commits a buffered prefix before a consumed Return command", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: true });
+    auth.correctedText = "여기까지";
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-refined-prefix-command",
+      revision: 1,
+      text: "여기까지",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 2,
+      utterance_id: "utterance-refined-prefix-command",
+      revision: 2,
+      text: "엔",
+    });
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 3,
+      utterance_id: "utterance-refined-prefix-command",
+      revision: 3,
+      text: "엔터",
+    });
+
+    expect(auth.postEdited).toEqual(["여기까지"]);
+    expect(actions.inserted).toEqual(["여기까지"]);
+    expect(actions.executed).toEqual(["codex-send"]);
+    expect(actions.replaced).toEqual([]);
+    expect(actions.events).toEqual(["read", "execute:codex-send"]);
+  });
+
+  it("lets stop abort a speculative correction without late insertion", async () => {
+    const { controller, actions, auth } = await createController();
+    await controller.updateSettings({ postEditEnabled: true });
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    auth.postEditHandler = (_text, signal) => new Promise<string>((_resolve, reject) => {
+      markStarted?.();
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-stop-live-refine",
+      revision: 1,
+      text: "종료 전에 보정 중인 입력",
+    });
+    await started;
+    await controller.stop();
+
+    expect(actions.inserted).toEqual([]);
+    expect(actions.replaced).toEqual([]);
+    expect(actions.executed).toEqual([]);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "disabled",
+      postProcessing: false,
+      postProcessingState: "idle",
+    });
   });
 
   it("fires an exact stable segment without waiting for the final event", async () => {
@@ -301,6 +534,40 @@ describe("VoiceController segment commands", () => {
 });
 
 describe("VoiceController streaming revisions", () => {
+  it("accepts reused sequence numbers after a replacement session starts", async () => {
+    const { controller, actions } = await createController();
+    const session = (id: string) => ({
+      type: "session.started",
+      session: {
+        session_id: id,
+        status: "active",
+        config: {
+          provider_mode: "streaming_sse",
+          transcript_delivery_mode: "segment",
+        },
+      },
+    });
+
+    await controller.acceptDictationEvent(session("session-1"));
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 1,
+      utterance_id: "utterance-session-1",
+      revision: 1,
+      text: "첫 세션",
+    });
+    await controller.acceptDictationEvent(session("session-2"));
+    await controller.acceptDictationEvent({
+      type: "transcript.final",
+      sequence_no: 1,
+      utterance_id: "utterance-session-2",
+      revision: 1,
+      text: "둘째 세션",
+    });
+
+    expect(actions.inserted).toEqual(["첫 세션 ", "둘째 세션 "]);
+  });
+
   it("routes plain Fn text to live focus without an AX context or app allowlist", async () => {
     const { controller, actions } = await createController("live", "scratch");
 

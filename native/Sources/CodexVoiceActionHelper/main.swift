@@ -3,7 +3,7 @@ import Cocoa
 import Foundation
 import Network
 
-private let helperVersion = "0.6.0"
+private let helperVersion = "0.6.17"
 private let maximumRequestAgeMs: Double = 5_000
 private var functionKeyMonitorAvailable = false
 private let excludedBundleIds = Set([
@@ -33,6 +33,9 @@ private struct Response: Encodable {
     let text: String?
     let targetBundleId: String?
     let targetContextId: String?
+    let targetDisplayName: String?
+    let targetBundlePath: String?
+    let targetBinding: TargetBindingState?
 
     init(
         id: String,
@@ -43,7 +46,10 @@ private struct Response: Encodable {
         error: String? = nil,
         text: String? = nil,
         targetBundleId: String? = nil,
-        targetContextId: String? = nil
+        targetContextId: String? = nil,
+        targetDisplayName: String? = nil,
+        targetBundlePath: String? = nil,
+        targetBinding: TargetBindingState? = nil
     ) {
         self.id = id
         self.ok = ok
@@ -54,14 +60,43 @@ private struct Response: Encodable {
         self.text = text
         self.targetBundleId = targetBundleId
         self.targetContextId = targetContextId
+        self.targetDisplayName = targetDisplayName
+        self.targetBundlePath = targetBundlePath
+        self.targetBinding = targetBinding
     }
 }
 
-private struct BridgeEvent: Encodable {
+private enum TargetBindingState: String, Encodable {
+    case foreground
+    case background
+    case rebinding
+    case invalid
+}
+
+private enum TargetBindingInvalidReason: String, Encodable {
+    case processTerminated = "process-terminated"
+    case inputUnavailable = "input-unavailable"
+}
+
+private struct FunctionKeyBridgeEvent: Encodable {
     let type: String
     let state: String
     let targetMode: String
     let timestampMs: Double
+}
+
+private struct TargetBindingBridgeEvent: Encodable {
+    let type: String
+    let targetContextId: String
+    let binding: TargetBindingState
+    let reason: TargetBindingInvalidReason?
+    let timestampMs: Double
+}
+
+private struct TargetBindingSnapshot {
+    let targetContextId: String
+    let binding: TargetBindingState
+    let reason: TargetBindingInvalidReason?
 }
 
 private func encodedLine<T: Encodable>(_ value: T) -> Data? {
@@ -140,6 +175,22 @@ private func focusedEditableElement(in root: AXUIElement, expectedPid: pid_t? = 
 
 private func focusedEditableElement() -> AXUIElement? {
     focusedEditableElement(in: AXUIElementCreateSystemWide())
+}
+
+private func waitForFocusedEditableElement(
+    in root: AXUIElement,
+    expectedPid: pid_t? = nil,
+    attempts: Int = 6
+) -> AXUIElement? {
+    for attempt in 0..<attempts {
+        if let element = focusedEditableElement(in: root, expectedPid: expectedPid) {
+            return element
+        }
+        if attempt + 1 < attempts {
+            usleep(5_000)
+        }
+    }
+    return nil
 }
 
 private func editableTextValue(_ element: AXUIElement) -> String? {
@@ -330,17 +381,236 @@ private final class CapturedTarget {
     let id = UUID().uuidString.lowercased()
     let bundleId: String
     let pid: pid_t
+    let displayName: String
+    let bundlePath: String?
+    private let runningApplication: NSRunningApplication
     private let applicationElement: AXUIElement
     private var editableElement: AXUIElement
     private var pendingElementRefresh: EditableElementRefresh?
+    private var binding: TargetBindingState = .foreground
+    private var invalidReason: TargetBindingInvalidReason?
+    private var accessibilityObserver: AXObserver?
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
+    private var rebindDeadline: DispatchWorkItem?
+    private var insertionFailedDuringRebind = false
+    private var onBindingChange: ((TargetBindingSnapshot) -> Void)?
 
-    init(bundleId: String, pid: pid_t, element: AXUIElement) {
+    init(application: NSRunningApplication, bundleId: String, pid: pid_t, element: AXUIElement) {
+        self.runningApplication = application
         self.bundleId = bundleId
         self.pid = pid
+        self.displayName = application.localizedName ?? bundleId
+        self.bundlePath = application.bundleURL?.path
         self.applicationElement = AXUIElementCreateApplication(pid)
         self.editableElement = element
         _ = AXUIElementSetMessagingTimeout(applicationElement, 0.8)
         _ = AXUIElementSetMessagingTimeout(editableElement, 0.8)
+    }
+
+    var bindingState: TargetBindingState { binding }
+
+    func startObserving(onBindingChange: @escaping (TargetBindingSnapshot) -> Void) {
+        self.onBindingChange = onBindingChange
+        installAccessibilityObserver()
+
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObserverTokens.append(center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleWorkspaceActivation(notification)
+        })
+        workspaceObserverTokens.append(center.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleWorkspaceDeactivation(notification)
+        })
+        workspaceObserverTokens.append(center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleWorkspaceTermination(notification)
+        })
+    }
+
+    func stopObserving() {
+        rebindDeadline?.cancel()
+        rebindDeadline = nil
+        let center = NSWorkspace.shared.notificationCenter
+        for token in workspaceObserverTokens {
+            center.removeObserver(token)
+        }
+        workspaceObserverTokens.removeAll()
+        if let accessibilityObserver {
+            AXObserverRemoveNotification(
+                accessibilityObserver,
+                applicationElement,
+                kAXFocusedUIElementChangedNotification as CFString
+            )
+            CFRunLoopRemoveSource(
+                CFRunLoopGetMain(),
+                AXObserverGetRunLoopSource(accessibilityObserver),
+                .commonModes
+            )
+        }
+        accessibilityObserver = nil
+        onBindingChange = nil
+    }
+
+    private func installAccessibilityObserver() {
+        var candidate: AXObserver?
+        guard AXObserverCreate(
+            pid,
+            CapturedTarget.accessibilityCallback,
+            &candidate
+        ) == .success, let candidate else {
+            return
+        }
+        guard AXObserverAddNotification(
+            candidate,
+            applicationElement,
+            kAXFocusedUIElementChangedNotification as CFString,
+            Unmanaged.passUnretained(self).toOpaque()
+        ) == .success else {
+            return
+        }
+        accessibilityObserver = candidate
+        CFRunLoopAddSource(
+            CFRunLoopGetMain(),
+            AXObserverGetRunLoopSource(candidate),
+            .commonModes
+        )
+    }
+
+    private static let accessibilityCallback: AXObserverCallback = {
+        _, _, _, reference in
+        guard let reference else { return }
+        let target = Unmanaged<CapturedTarget>
+            .fromOpaque(reference)
+            .takeUnretainedValue()
+        target.handleAccessibilityFocusChange()
+    }
+
+    private func application(from notification: Notification) -> NSRunningApplication? {
+        notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    }
+
+    private func isCapturedApplication(_ application: NSRunningApplication) -> Bool {
+        application.isEqual(runningApplication)
+    }
+
+    private func isTargetFrontmost() -> Bool {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
+        return frontmost.isEqual(runningApplication)
+    }
+
+    private func applicationIsValid() -> Bool {
+        !runningApplication.isTerminated && runningApplication.bundleIdentifier == bundleId
+    }
+
+    private func publishBindingIfChanged(
+        _ next: TargetBindingState,
+        reason: TargetBindingInvalidReason? = nil
+    ) {
+        guard binding != next || invalidReason != reason else { return }
+        binding = next
+        invalidReason = reason
+        onBindingChange?(TargetBindingSnapshot(
+            targetContextId: id,
+            binding: next,
+            reason: reason
+        ))
+    }
+
+    private func markInvalid(_ reason: TargetBindingInvalidReason) {
+        pendingElementRefresh = nil
+        rebindDeadline?.cancel()
+        rebindDeadline = nil
+        publishBindingIfChanged(.invalid, reason: reason)
+    }
+
+    private func handleWorkspaceActivation(_ notification: Notification) {
+        guard let application = application(from: notification), binding != .invalid else {
+            return
+        }
+        if isCapturedApplication(application) {
+            guard applicationIsValid() else {
+                markInvalid(.processTerminated)
+                return
+            }
+            if let focused = focusedEditableElement(
+                in: applicationElement,
+                expectedPid: pid
+            ) {
+                adopt(focused)
+            }
+            publishBindingIfChanged(.foreground)
+        } else if binding == .foreground || binding == .rebinding {
+            transitionToBackground()
+        }
+    }
+
+    private func handleWorkspaceDeactivation(_ notification: Notification) {
+        guard let application = application(from: notification),
+              isCapturedApplication(application),
+              binding != .invalid else {
+            return
+        }
+        transitionToBackground()
+    }
+
+    private func handleWorkspaceTermination(_ notification: Notification) {
+        guard let application = application(from: notification),
+              isCapturedApplication(application) else {
+            return
+        }
+        markInvalid(.processTerminated)
+    }
+
+    private func handleAccessibilityFocusChange() {
+        guard binding != .invalid, applicationIsValid() else {
+            if !applicationIsValid() { markInvalid(.processTerminated) }
+            return
+        }
+        guard let focused = focusedEditableElement(
+            in: applicationElement,
+            expectedPid: pid
+        ) else {
+            return
+        }
+        if pendingElementRefresh != nil, refreshMatchesPending(focused) {
+            finishRebind(with: focused)
+            return
+        }
+        if isTargetFrontmost() {
+            adopt(focused)
+            publishBindingIfChanged(.foreground)
+            return
+        }
+    }
+
+    private func transitionToBackground() {
+        guard applicationIsValid() else {
+            markInvalid(.processTerminated)
+            return
+        }
+        if let focused = focusedEditableElement(
+            in: applicationElement,
+            expectedPid: pid
+        ) {
+            adopt(focused)
+        }
+        guard isEditableElement(editableElement, expectedPid: pid) else {
+            markInvalid(.inputUnavailable)
+            return
+        }
+        publishBindingIfChanged(
+            pendingElementRefresh == nil ? .background : .rebinding
+        )
     }
 
     private func adopt(_ element: AXUIElement) {
@@ -348,8 +618,27 @@ private final class CapturedTarget {
         editableElement = element
     }
 
+    private func refreshMatchesPending(_ candidate: AXUIElement) -> Bool {
+        guard let baseline = pendingElementRefresh else { return false }
+        if !CFEqual(candidate, baseline.element) { return true }
+        guard let previousValue = baseline.value,
+              let currentValue = editableTextValue(candidate) else {
+            return false
+        }
+        return currentValue != previousValue
+    }
+
+    private func finishRebind(with element: AXUIElement) {
+        adopt(element)
+        pendingElementRefresh = nil
+        insertionFailedDuringRebind = false
+        rebindDeadline?.cancel()
+        rebindDeadline = nil
+        publishBindingIfChanged(isTargetFrontmost() ? .foreground : .background)
+    }
+
     private func refreshElementAfterAction(attempts: Int) -> AXUIElement? {
-        guard let baseline = pendingElementRefresh else { return nil }
+        guard pendingElementRefresh != nil else { return nil }
         var latestCandidate: AXUIElement?
 
         for attempt in 0..<attempts {
@@ -358,18 +647,8 @@ private final class CapturedTarget {
                 expectedPid: pid
             ) {
                 latestCandidate = candidate
-                let elementChanged = !CFEqual(candidate, baseline.element)
-                let valueChanged: Bool
-                if let previousValue = baseline.value,
-                   let currentValue = editableTextValue(candidate) {
-                    valueChanged = currentValue != previousValue
-                } else {
-                    valueChanged = false
-                }
-
-                if elementChanged || valueChanged {
-                    adopt(candidate)
-                    pendingElementRefresh = nil
+                if refreshMatchesPending(candidate) {
+                    finishRebind(with: candidate)
                     return candidate
                 }
             }
@@ -394,11 +673,19 @@ private final class CapturedTarget {
         // Return on an already empty editor cannot submit/remount it.
         guard value?.isEmpty != true else { return }
         pendingElementRefresh = EditableElementRefresh(element: element, value: value)
+        insertionFailedDuringRebind = false
+        if !isTargetFrontmost() {
+            publishBindingIfChanged(.rebinding)
+        }
     }
 
     func cancelPreparedHotkey(_ key: String) {
         guard key == "return" else { return }
         pendingElementRefresh = nil
+        insertionFailedDuringRebind = false
+        rebindDeadline?.cancel()
+        rebindDeadline = nil
+        publishBindingIfChanged(isTargetFrontmost() ? .foreground : .background)
     }
 
     func hotkeyDidDispatch(_ key: String) {
@@ -407,18 +694,81 @@ private final class CapturedTarget {
         // queue. Give Electron/Chromium time to clear or replace the submitted
         // composer before any immediately following transcript is delivered.
         _ = refreshElementAfterAction(attempts: 40)
+        guard pendingElementRefresh != nil else { return }
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingElementRefresh != nil else { return }
+            let candidate = self.refreshElementAfterAction(attempts: 20)
+            if self.pendingElementRefresh != nil,
+               !self.insertionFailedDuringRebind,
+               let candidate {
+                self.finishRebind(with: candidate)
+            } else if self.pendingElementRefresh != nil {
+                self.markInvalid(.inputUnavailable)
+            }
+        }
+        rebindDeadline?.cancel()
+        rebindDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: deadline)
     }
 
     func didInsertText(into element: AXUIElement) {
+        if pendingElementRefresh != nil {
+            finishRebind(with: element)
+            return
+        }
         adopt(element)
-        pendingElementRefresh = nil
+        publishBindingIfChanged(isTargetFrontmost() ? .foreground : .background)
+    }
+
+    func didFailInsertion() {
+        if pendingElementRefresh != nil {
+            insertionFailedDuringRebind = true
+            if !isTargetFrontmost() {
+                publishBindingIfChanged(.rebinding)
+            }
+            return
+        }
+        markInvalid(.inputUnavailable)
+    }
+
+    func waitUntilFocused(_ element: AXUIElement, attempts: Int = 20) -> Bool {
+        for attempt in 0..<attempts {
+            if let focused = focusedEditableElement(
+                in: applicationElement,
+                expectedPid: pid
+            ), CFEqual(focused, element) {
+                return true
+            }
+            if attempt + 1 < attempts {
+                usleep(5_000)
+            }
+        }
+        return false
     }
 
     func resolveElement() -> AXUIElement? {
-        guard let running = NSRunningApplication(processIdentifier: pid),
-              !running.isTerminated,
-              running.bundleIdentifier == bundleId else {
+        guard binding != .invalid else { return nil }
+        guard applicationIsValid() else {
+            markInvalid(.processTerminated)
             return nil
+        }
+        if isTargetFrontmost() {
+            guard let focused = waitForFocusedEditableElement(
+                in: applicationElement,
+                expectedPid: pid
+            ) else {
+                markInvalid(.inputUnavailable)
+                return nil
+            }
+            adopt(focused)
+            if pendingElementRefresh == nil {
+                publishBindingIfChanged(.foreground)
+            }
+            return focused
+        }
+        if binding == .foreground {
+            transitionToBackground()
+            if binding == .invalid { return nil }
         }
         if pendingElementRefresh != nil,
            let replacement = refreshElementAfterAction(attempts: 20) {
@@ -427,14 +777,15 @@ private final class CapturedTarget {
         if isEditableElement(editableElement, expectedPid: pid) {
             return editableElement
         }
-        guard let replacement = focusedEditableElement(
-            in: applicationElement,
-            expectedPid: pid
-        ) else {
-            return nil
-        }
-        adopt(replacement)
-        return replacement
+        // Once the app is backgrounded, never follow its internal focus to a
+        // different control. Only the explicit Return rebinding path above may
+        // replace the pinned editor.
+        markInvalid(.inputUnavailable)
+        return nil
+    }
+
+    deinit {
+        stopObserving()
     }
 }
 
@@ -446,6 +797,7 @@ private struct ResolvedTarget {
 
 private final class TargetRegistry {
     private var targets: [String: CapturedTarget] = [:]
+    var onBindingChange: ((TargetBindingSnapshot) -> Void)?
 
     func captureFrontmost() -> CapturedTarget? {
         guard trusted(prompt: false),
@@ -457,10 +809,21 @@ private final class TargetRegistry {
         let pid = application.processIdentifier
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.8)
-        guard let element = focusedEditableElement(in: appElement, expectedPid: pid) else {
+        guard let element = waitForFocusedEditableElement(
+            in: appElement,
+            expectedPid: pid
+        ) else {
             return nil
         }
-        let captured = CapturedTarget(bundleId: bundleId, pid: pid, element: element)
+        let captured = CapturedTarget(
+            application: application,
+            bundleId: bundleId,
+            pid: pid,
+            element: element
+        )
+        captured.startObserving { [weak self] snapshot in
+            self?.onBindingChange?(snapshot)
+        }
         targets[captured.id] = captured
         return captured
     }
@@ -479,6 +842,7 @@ private final class TargetRegistry {
             return ResolvedTarget(target: nil, element: nil, error: "Captured target is not allowlisted.")
         }
         guard let element = target.resolveElement() else {
+            target.stopObserving()
             targets.removeValue(forKey: contextId)
             return ResolvedTarget(target: nil, element: nil, error: "Captured text field is no longer available.")
         }
@@ -487,7 +851,7 @@ private final class TargetRegistry {
 
     func release(contextId: String?) {
         guard let contextId else { return }
-        targets.removeValue(forKey: contextId)
+        targets.removeValue(forKey: contextId)?.stopObserving()
     }
 }
 
@@ -511,6 +875,7 @@ private func insertTextIntoCapturedTarget(
     guard let backgroundPid = dispatchPid(for: target) else {
         let inserted = postUnicode(text)
         if inserted { target.didInsertText(into: element) }
+        else { target.didFailInsertion() }
         return inserted
     }
 
@@ -519,7 +884,7 @@ private func insertTextIntoCapturedTarget(
     // from the destructive AXValue replacement that caused the cursor-zero
     // regression. Per-grapheme process events remain a compatibility fallback.
     let previousValue = editableTextValue(element)
-    _ = focusForBackgroundEditing(element)
+    let focusRequested = focusForBackgroundEditing(element)
     if replaceSelectedTextUsingAccessibility(
         text,
         element: element,
@@ -529,10 +894,21 @@ private func insertTextIntoCapturedTarget(
         return true
     }
 
-    guard postUnicode(text, toPid: backgroundPid) else { return false }
+    // A PID event targets that process's internal keyboard focus, not a specific
+    // AX node. Never use the fallback until the pinned editor is confirmed as
+    // focused, or text could leak into a different control in the same app.
+    guard focusRequested, target.waitUntilFocused(element) else {
+        target.didFailInsertion()
+        return false
+    }
+    guard postUnicode(text, toPid: backgroundPid) else {
+        target.didFailInsertion()
+        return false
+    }
     let inserted = previousValue == nil ||
         waitForTextValueChange(from: previousValue!, element: element)
     if inserted { target.didInsertText(into: element) }
+    else { target.didFailInsertion() }
     return inserted
 }
 
@@ -574,7 +950,10 @@ private func handle(_ request: Request) -> Response {
             fnMonitorAvailable: functionKeyMonitorAvailable,
             error: nil,
             targetBundleId: target.bundleId,
-            targetContextId: target.id
+            targetContextId: target.id,
+            targetDisplayName: target.displayName,
+            targetBundlePath: target.bundlePath,
+            targetBinding: target.bindingState
         )
     case "insertText":
         guard trusted(prompt: false) else {
@@ -704,11 +1083,17 @@ private func handle(_ request: Request) -> Response {
                   let element = resolved.element else {
                 return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey dispatch failed.")
             }
+            let destinationPid = dispatchPid(for: target)
+            if destinationPid != nil,
+               (!focusForBackgroundEditing(element) || !target.waitUntilFocused(element)) {
+                target.didFailInsertion()
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey target is no longer focused.")
+            }
             target.prepareForHotkey(key, element: element)
             guard postHotkey(
                 key: key,
                 modifiers: request.modifiers ?? [],
-                toPid: dispatchPid(for: target)
+                toPid: destinationPid
             ) else {
                 target.cancelPreparedHotkey(key)
                 return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey dispatch failed.")
@@ -880,6 +1265,9 @@ private final class LoopbackBridge {
     }
 
     private func startFunctionKeyMonitor() {
+        targetRegistry.onBindingChange = { [weak self] snapshot in
+            self?.sendTargetBinding(snapshot)
+        }
         let monitor = FunctionKeyMonitor { [weak self] pressed, targetMode in
             self?.sendFunctionKeyState(pressed: pressed, targetMode: targetMode)
         }
@@ -888,10 +1276,24 @@ private final class LoopbackBridge {
     }
 
     private func sendFunctionKeyState(pressed: Bool, targetMode: String) {
-        let event = BridgeEvent(
+        let event = FunctionKeyBridgeEvent(
             type: "functionKey",
             state: pressed ? "down" : "up",
             targetMode: targetMode,
+            timestampMs: Date().timeIntervalSince1970 * 1_000
+        )
+        guard let data = encodedLine(event) else { return }
+        connection.send(content: data, completion: .contentProcessed { error in
+            if error != nil { exit(0) }
+        })
+    }
+
+    private func sendTargetBinding(_ snapshot: TargetBindingSnapshot) {
+        let event = TargetBindingBridgeEvent(
+            type: "targetBinding",
+            targetContextId: snapshot.targetContextId,
+            binding: snapshot.binding,
+            reason: snapshot.reason,
             timestampMs: Date().timeIntervalSince1970 * 1_000
         )
         guard let data = encodedLine(event) else { return }
@@ -910,6 +1312,7 @@ private final class LoopbackBridge {
             if complete || error != nil {
                 self.startupWatchdog?.cancel()
                 self.functionKeyMonitor?.stop()
+                targetRegistry.onBindingChange = nil
                 self.connection.cancel()
                 exit(0)
             }

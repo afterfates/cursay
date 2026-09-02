@@ -16,6 +16,8 @@ if [[ "${CURSAY_FORCE_NATIVE_REBUILD:-0}" != "1" ]] \
   exit 0
 fi
 
+source "$ROOT/scripts/codesign-config.sh"
+
 rm -rf "$APP"
 mkdir -p "$MACOS"
 cp "$ROOT/native/Info.plist" "$CONTENTS/Info.plist"
@@ -29,5 +31,12 @@ swiftc \
   "$SOURCE" \
   -o "$EXECUTABLE"
 
-chmod 755 "$EXECUTABLE"
-codesign --force --sign - --timestamp=none "$APP" >/dev/null 2>&1
+chmod 755 "$MACOS/Codex Voice Control"
+cvc_sign_adhoc \
+  "$APP" \
+  "$CVC_NATIVE_HELPER_IDENTIFIER" \
+  "$CVC_NATIVE_HELPER_REQUIREMENT" \
+  >/dev/null
+
+codesign --verify --strict --verbose=2 "$APP"
+cvc_assert_designated_requirement "$APP" "$CVC_NATIVE_HELPER_REQUIREMENT"

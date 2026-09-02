@@ -38,8 +38,8 @@ export function transitionFnGesture(
     }
     if (current.mode === "continuous") {
       return {
-        state: { mode: "continuous-pressed", downAt: timestampMs },
-        action: "none",
+        state: createFnGestureState(),
+        action: "stop",
         heldForMs: null,
       };
     }

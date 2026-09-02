@@ -129,9 +129,6 @@ export class CaptureStateMachine {
             mode: null,
             targetMode: null,
             targetContextId: null,
-            targetBinding: this.state.targetBinding === "none"
-              ? "invalid"
-              : this.state.targetBinding,
           });
         }
         return this.commit({

@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   app,
   BrowserWindow,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -23,6 +24,7 @@ import type {
   VoiceSnapshot,
   MicrophonePermissionState,
   PushToTalkEvent,
+  TargetBindingEvent,
 } from "../shared/contracts.js";
 import { ActionBridge } from "./services/ActionBridge.js";
 import { CodexAuthBroker } from "./services/CodexAuthBroker.js";
@@ -30,6 +32,10 @@ import { SettingsStore } from "./services/SettingsStore.js";
 import { VoiceController } from "./services/VoiceController.js";
 import { LoginLaunchAgent } from "./services/LoginLaunchAgent.js";
 import { CaptureCoordinator } from "./services/CaptureCoordinator.js";
+import {
+  getTargetIconCacheKey,
+  getTargetIconCandidates,
+} from "./services/TargetIconResolver.js";
 
 let mainWindow: BrowserWindow | null = null;
 let popoverWindow: BrowserWindow | null = null;
@@ -42,20 +48,39 @@ let quitting = false;
 const captureCoordinator = new CaptureCoordinator();
 const captureTargetContexts = new Map<number, string>();
 let pushToTalkOperation: Promise<void> = Promise.resolve();
+const targetIconCache = new Map<string, Promise<string | null>>();
 let overlayHideTimer: NodeJS.Timeout | null = null;
 let overlayMicrophoneLevel = 0;
+const ESCAPE_ACCELERATOR = "Escape";
 
 const OVERLAY_HTML = `<!doctype html>
-<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
 *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}body{display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif}
-.pill{display:flex;width:246px;height:34px;align-items:center;gap:10px;padding:0 9px 0 11px;color:#f7f1e8;border:1px solid rgba(255,255,255,.16);border-radius:9px;background:rgba(32,30,26,.96);box-shadow:0 8px 24px rgba(32,26,20,.25);backdrop-filter:blur(16px);transform:translateZ(0)}
-.wave{display:flex;width:36px;height:17px;align-items:center;gap:2px;padding-right:9px;border-right:1px solid rgba(255,255,255,.15)}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:2px;background:#e76452;opacity:.72;transition:height 50ms linear,opacity 80ms linear}
+.pill{display:flex;width:262px;height:34px;align-items:center;gap:9px;padding:0 9px;color:#f7f1e8;border:1px solid rgba(255,255,255,.16);border-radius:9px;background:rgba(32,30,26,.96);box-shadow:0 8px 24px rgba(32,26,20,.25);backdrop-filter:blur(16px);transform:translateZ(0)}
+.target{display:none;width:18px;height:18px;flex:0 0 18px;align-items:center;justify-content:center}.is-pinned .target{display:flex}.target img,.target-fallback{width:18px;height:18px;border-radius:4px}.target img{object-fit:contain}.target img:not([src]){display:none}.target img[src]+.target-fallback{display:none}.target-fallback{display:grid;place-items:center;background:rgba(255,255,255,.14);font-size:8px;font-weight:700}
+.wave{display:flex;width:36px;height:17px;flex:0 0 36px;align-items:center;gap:2px;padding-right:7px;border-right:1px solid rgba(255,255,255,.15)}.bar{width:2px;height:2px;flex:0 0 2px;border-radius:2px;background:#e76452;opacity:.72;transition:height 50ms linear,opacity 80ms linear}
 .copy{display:flex;min-width:0;flex:1;align-items:baseline;gap:5px;white-space:nowrap}.mode{font-size:9px;font-weight:650}.detail{overflow:hidden;color:rgba(247,241,232,.58);font-size:8px;text-overflow:ellipsis}.key{display:flex;height:19px;align-items:center;padding:0 6px;color:rgba(247,241,232,.75);border:1px solid rgba(255,255,255,.18);border-radius:5px;font-size:7.5px;white-space:nowrap}
-.status{display:none;min-width:0;flex:1;color:#f0b8aa;font-size:8.5px;font-weight:650}.processing .copy{display:none}.processing .status{display:block}.processing .key{display:none}.processing .bar{height:4px!important;animation:process .75s ease-in-out infinite}.processing .bar:nth-child(2n){animation-delay:.12s}.done .bar{height:4px!important;background:#75b17d}.error .bar{height:4px!important;background:#ef8a7d}
+.status{display:none;min-width:0;flex:1;color:#f0b8aa;font-size:8.5px;font-weight:650;white-space:nowrap}.connecting .copy,.correcting .copy,.post-timeout .copy,.post-failed .copy,.post-success .copy,.processing .copy,.error .copy,.target-invalid .copy{display:none}.connecting .status,.correcting .status,.post-timeout .status,.post-failed .status,.post-success .status,.processing .status,.error .status,.target-invalid .status{display:block}.connecting .key,.correcting .key,.post-timeout .key,.post-failed .key,.post-success .key,.processing .key,.error .key,.target-invalid .key{display:none}
+.connecting .bar,.correcting .bar,.processing .bar{height:4px!important;animation:process .75s ease-in-out infinite}.connecting .bar:nth-child(2n),.correcting .bar:nth-child(2n),.processing .bar:nth-child(2n){animation-delay:.12s}.post-success .bar,.done .bar{height:4px!important;background:#75b17d}.post-timeout .bar,.post-failed .bar,.error .bar,.target-invalid .bar{height:4px!important;background:#ef8a7d}
 @keyframes process{0%,100%{opacity:.35;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
-</style></head><body><div id="pill" class="pill listening" role="status" aria-label="Listening"><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><div class="copy"><span id="mode" class="mode">Follow</span><span>·</span><span id="detail" class="detail">Current cursor</span></div><span class="status">Refining your words…</span><span id="key" class="key">Fn</span></div>
-<script>(function(){var pill=document.getElementById('pill');var modeLabel=document.getElementById('mode');var detail=document.getElementById('detail');var key=document.getElementById('key');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='listening';var noiseFloor=.015;function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.72'})}window.setOverlayState=function(value){var previous=mode;mode=value.mode;var pinned=value.targetMode==='pinned';modeLabel.textContent=pinned?'Pin':'Follow';detail.textContent=pinned?'Pinned field':'Current cursor';key.textContent=pinned?'Control + Fn':'Fn';pill.className='pill '+mode;pill.setAttribute('aria-label',(pinned?'Pin':'Follow')+' '+mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=mode==='listening'||mode==='continuous';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if(mode!=='listening'&&mode!=='continuous')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(15*sample))+'px';bar.style.opacity=String(.72+.28*sample)})};reset()})();</script></body></html>`;
+</style></head><body><div id="pill" class="pill connecting target-none" role="status" aria-label="Connecting"><div class="target" aria-hidden="true"><img id="target-icon" alt=""><span id="target-fallback" class="target-fallback">•</span></div><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><div class="copy"><span id="mode" class="mode">Follow</span><span>·</span><span id="detail" class="detail">Current cursor</span></div><span id="status" class="status">Connecting…</span><span id="key" class="key">Fn</span></div>
+<script>(function(){var pill=document.getElementById('pill');var icon=document.getElementById('target-icon');var fallback=document.getElementById('target-fallback');var modeLabel=document.getElementById('mode');var detail=document.getElementById('detail');var status=document.getElementById('status');var key=document.getElementById('key');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='connecting';var binding='none';var noiseFloor=.015;var correctionStartedAt=0;var correctionTimer=0;var staticStatus='Connecting…';function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.72'})}function stopClock(){if(correctionTimer)clearInterval(correctionTimer);correctionTimer=0;correctionStartedAt=0}function updateStatus(){if(mode==='correcting'&&correctionStartedAt>0){status.textContent='Refining · '+(Math.max(0,Date.now()-correctionStartedAt)/1000).toFixed(1)+'s'}else{status.textContent=staticStatus}}window.setOverlayState=function(value){var previous=mode;mode=value.mode;binding=value.binding||'none';var pinned=value.targetMode==='pinned';pill.className='pill '+mode+' target-'+binding+(pinned?' is-pinned':'');modeLabel.textContent=pinned?'Pin':'Follow';detail.textContent=pinned?(value.displayName||'Pinned field'):'Current cursor';key.textContent=pinned?'Control + Fn':'Fn';var name=value.displayName||'Pinned field';var image=typeof value.iconDataUrl==='string'&&value.iconDataUrl.indexOf('data:image/png;base64,')===0?value.iconDataUrl:'';if(image)icon.setAttribute('src',image);else icon.removeAttribute('src');fallback.textContent=Array.from(name)[0]||'•';staticStatus=value.statusText||'Working…';var startedAt=Number(value.startedAt)||0;if(mode==='correcting'&&startedAt>0){if(correctionStartedAt!==startedAt){stopClock();correctionStartedAt=startedAt;correctionTimer=setInterval(updateStatus,100)}updateStatus()}else{stopClock();updateStatus()}pill.setAttribute('aria-label',(pinned?'Pin':'Follow')+' '+mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=(mode==='listening'||mode==='continuous')&&binding!=='invalid';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if((mode!=='listening'&&mode!=='continuous')||binding==='invalid')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(15*sample))+'px';bar.style.opacity=String(.72+.28*sample)})};reset()})();</script></body></html>`;
+
+function updateEscapeCancellationShortcut(snapshot: VoiceSnapshot): void {
+  if (snapshot.postProcessing) {
+    if (!globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
+      globalShortcut.register(ESCAPE_ACCELERATOR, () => {
+        if (!controller?.getSnapshot().postProcessing) return;
+        captureCoordinator.request("stop");
+      });
+    }
+    return;
+  }
+  if (globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
+    globalShortcut.unregister(ESCAPE_ACCELERATOR);
+  }
+}
 
 function getHelperAppPath(): string {
   const bundle = "Codex Voice Control.app";
@@ -83,13 +108,49 @@ function broadcast(snapshot: VoiceSnapshot): void {
   if (snapshot.phase === "error") {
     captureCoordinator.fail(snapshot.error ?? "Voice capture failed.");
   }
+  updateEscapeCancellationShortcut(snapshot);
   const capture = captureCoordinator.getState();
   if (
-    snapshot.postProcessing &&
-    (capture.phase === "starting" || capture.phase === "active")
+    snapshot.phase === "connecting" &&
+    capture.phase === "active"
   ) {
     clearOverlayHideTimer();
-    renderPushToTalkOverlay({ mode: "processing", targetMode: capture.targetMode }, capture);
+    renderPushToTalkOverlay({
+      mode: "connecting",
+      targetMode: capture.targetMode,
+      binding: capture.targetBinding,
+      displayName: capture.targetDisplayName,
+      iconDataUrl: capture.targetIconDataUrl,
+      statusText: "RECONNECTING",
+    }, capture);
+  } else if (
+    snapshot.postProcessingState !== "idle" &&
+    (capture.phase === "starting" || capture.phase === "active") &&
+    capture.targetBinding !== "invalid"
+  ) {
+    if (snapshot.postProcessingState === "cancelled") {
+      clearOverlayHideTimer();
+      pushToTalkOverlay?.hide();
+      updateTray(snapshot, capture);
+      return;
+    }
+    const presentation = snapshot.postProcessingState === "correcting"
+      ? { mode: "correcting" as const, statusText: "CORRECTING" }
+      : snapshot.postProcessingState === "timed-out"
+        ? { mode: "post-timeout" as const, statusText: "RAW / TIMEOUT" }
+        : snapshot.postProcessingState === "failed"
+          ? { mode: "post-failed" as const, statusText: "RAW / FAILED" }
+          : { mode: "post-success" as const, statusText: "REFINED" };
+    clearOverlayHideTimer();
+    renderPushToTalkOverlay({
+      mode: presentation.mode,
+      targetMode: capture.targetMode,
+      binding: capture.targetBinding,
+      displayName: capture.targetDisplayName,
+      iconDataUrl: capture.targetIconDataUrl,
+      statusText: presentation.statusText,
+      startedAt: snapshot.postProcessingStartedAt,
+    }, capture);
   } else {
     updateCaptureOverlay(capture);
   }
@@ -136,8 +197,13 @@ function positionPushToTalkOverlay(): void {
 }
 
 function renderPushToTalkOverlay(value: {
-  mode: "listening" | "continuous" | "processing" | "done" | "error";
+  mode: "connecting" | "listening" | "continuous" | "correcting" | "post-timeout" | "post-failed" | "post-success" | "processing" | "done" | "error";
   targetMode?: CaptureState["targetMode"];
+  binding?: CaptureState["targetBinding"];
+  displayName?: string | null;
+  iconDataUrl?: string | null;
+  statusText?: string | null;
+  startedAt?: number | null;
 }, expected: CaptureState): void {
   const overlay = pushToTalkOverlay;
   if (!overlay || overlay.isDestroyed()) return;
@@ -156,6 +222,9 @@ function renderPushToTalkOverlay(value: {
       `window.setOverlayState(${JSON.stringify({
         ...value,
         targetMode: value.targetMode ?? expected.targetMode,
+        binding: value.binding ?? expected.targetBinding,
+        displayName: value.displayName ?? expected.targetDisplayName,
+        iconDataUrl: value.iconDataUrl ?? expected.targetIconDataUrl,
       })})`,
       true,
     );
@@ -242,10 +311,73 @@ function handlePushToTalk(event: PushToTalkEvent): void {
         };
       }
     }
-    captureCoordinator.handlePushToTalk(preparedEvent);
+    const next = captureCoordinator.handlePushToTalk(preparedEvent);
+    if (
+      preparedEvent.state === "down" &&
+      preparedEvent.targetContextId &&
+      preparedEvent.targetBundlePath &&
+      next.targetContextId === preparedEvent.targetContextId
+    ) {
+      void loadTargetIcon(
+        preparedEvent.targetBundlePath,
+        preparedEvent.targetContextId,
+        preparedEvent.targetBundleId,
+      );
+    }
   };
   const current = pushToTalkOperation.then(run, run);
   pushToTalkOperation = current.catch(() => undefined);
+}
+
+async function resolveTargetIcon(
+  bundlePath: string,
+  bundleId: string | null,
+): Promise<string | null> {
+  for (const candidate of getTargetIconCandidates(bundlePath, bundleId)) {
+    const customIcon = nativeImage.createFromPath(candidate);
+    if (!customIcon.isEmpty()) {
+      return customIcon.resize({ width: 64, height: 64, quality: "best" }).toDataURL();
+    }
+  }
+
+  const appIcon = await app.getFileIcon(bundlePath, { size: "normal" });
+  if (appIcon.isEmpty()) return null;
+  return appIcon.resize({ width: 64, height: 64, quality: "best" }).toDataURL();
+}
+
+async function loadTargetIcon(
+  bundlePath: string,
+  targetContextId: string,
+  bundleId: string | null,
+): Promise<void> {
+  const cacheKey = getTargetIconCacheKey(bundlePath, bundleId);
+  let pending = targetIconCache.get(cacheKey);
+  if (!pending) {
+    if (targetIconCache.size >= 64) {
+      const oldest = targetIconCache.keys().next().value;
+      if (typeof oldest === "string") targetIconCache.delete(oldest);
+    }
+    pending = resolveTargetIcon(bundlePath, bundleId).catch(() => null);
+    targetIconCache.set(cacheKey, pending);
+  }
+  const dataUrl = await pending;
+  if (dataUrl) captureCoordinator.setTargetIcon(targetContextId, dataUrl);
+}
+
+function handleTargetBinding(event: TargetBindingEvent): void {
+  const before = captureCoordinator.getState();
+  if (before.targetContextId !== event.targetContextId) return;
+  const next = captureCoordinator.acceptTargetBinding(event);
+  if (
+    event.binding === "invalid" &&
+    (next.phase === "starting" || next.phase === "active")
+  ) {
+    const target = next.targetDisplayName ?? next.targetBundleId ?? "입력 대상";
+    const detail = event.reason === "process-terminated"
+      ? `${target} 앱이 종료되어 연결이 끊겼습니다.`
+      : `${target} 입력창과의 연결이 끊겼습니다.`;
+    captureCoordinator.fail(detail);
+  }
 }
 
 function updateCaptureOverlay(state: CaptureState): void {
@@ -258,24 +390,41 @@ function updateCaptureOverlay(state: CaptureState): void {
 
   if (state.phase === "starting" || state.phase === "active") {
     renderPushToTalkOverlay({
-      mode: state.mode === "fn-continuous" ? "continuous" : "listening",
+      mode: state.phase === "starting"
+        ? "connecting"
+        : state.mode === "fn-continuous" ? "continuous" : "listening",
       targetMode: state.targetMode,
+      binding: state.targetBinding,
+      displayName: state.targetDisplayName,
+      iconDataUrl: state.targetIconDataUrl,
+      statusText: state.phase === "starting"
+        ? "CONNECTING"
+        : state.targetBinding === "invalid" ? "연결 끊김" : null,
     }, state);
     return;
   }
 
   overlayMicrophoneLevel = 0;
   if (state.phase === "stopping") {
-    renderPushToTalkOverlay({ mode: state.error ? "error" : "processing", targetMode: state.targetMode }, state);
-    hidePushToTalkOverlayAfter(5_000, state);
+    pushToTalkOverlay?.hide();
     return;
   }
 
-  renderPushToTalkOverlay({ mode: "error", targetMode: state.targetMode }, state);
+  renderPushToTalkOverlay({
+    mode: "error",
+    targetMode: state.targetMode,
+    binding: state.targetBinding,
+    displayName: state.targetDisplayName,
+    iconDataUrl: state.targetIconDataUrl,
+    statusText: "연결 끊김",
+  }, state);
   hidePushToTalkOverlayAfter(3_500, state);
 }
 
 function broadcastCaptureState(state: CaptureState): void {
+  if (state.phase === "stopping") {
+    controller?.cancelPendingAction("Voice capture was stopped.");
+  }
   if (state.targetContextId) {
     captureTargetContexts.set(state.sessionId, state.targetContextId);
   }
@@ -531,6 +680,9 @@ function registerIpc(): void {
       typeof request.sampleRate !== "number" ||
       typeof request.forceRefresh !== "boolean" ||
       typeof request.rollover !== "boolean" ||
+      (request.reconnectMode !== undefined &&
+        request.reconnectMode !== "planned" &&
+        request.reconnectMode !== "recovery") ||
       (request.targetMode !== undefined &&
         request.targetMode !== "live" &&
         request.targetMode !== "pinned" &&
@@ -659,6 +811,7 @@ else {
     controller = new VoiceController(settingsStore, authBroker, actionBridge);
     controller.on("snapshot", broadcast);
     controller.on("push-to-talk", handlePushToTalk);
+    controller.on("target-binding", handleTargetBinding);
     captureCoordinator.on("state", broadcastCaptureState);
     await controller.initialize();
     controller.setMicrophonePermission(getMicrophonePermission());
@@ -682,6 +835,9 @@ app.on("activate", () => {
 });
 app.on("before-quit", () => {
   quitting = true;
+  if (globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
+    globalShortcut.unregister(ESCAPE_ACCELERATOR);
+  }
   void controller?.dispose();
 });
 app.on("window-all-closed", () => {

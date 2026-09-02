@@ -2,7 +2,11 @@ import { EventEmitter } from "node:events";
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AuthState } from "../../shared/contracts.js";
+import type {
+  AuthState,
+  PostEditModel,
+  PostEditReasoningEffort,
+} from "../../shared/contracts.js";
 
 interface TokenLease {
   token: string;
@@ -32,15 +36,18 @@ const CHATGPT_CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/respo
 const CHATGPT_ACCOUNT_ID_CLAIM = "https://api.openai.com/auth.chatgpt_account_id";
 const CHATGPT_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
-const POST_EDIT_MODEL = "gpt-5.6-luna";
+export const POST_EDIT_MODEL: PostEditModel = "gpt-5.6-luna";
+export const POST_EDIT_REASONING_EFFORT: PostEditReasoningEffort = "medium";
+export const POST_EDIT_TIMEOUT_MS = 4_000;
 const POST_EDIT_SYSTEM_PROMPT = `You are a conservative multilingual ASR post-editor.
 
-Correct only likely speech-transcription errors using the full text as context.
+Correct only likely speech-transcription errors in the transcript.
+The editing context is reference material only. Never copy, continue, summarize, or return it.
 Preserve the user's meaning, wording, tone, level of detail, language, script, and intentional code-switching.
 When a likely phonetic mistranscription refers to a product or technical term already written elsewhere in the text, reuse that exact existing spelling.
 Do not translate, summarize, paraphrase, formalize, shorten, reorganize, or add content.
 If a word is uncertain, leave it unchanged.
-Return the corrected full text through the provided output schema.
+Return only the corrected transcript through the provided output schema.
 
 <examples>
   <example>Typeless를 쓰는데 타임리스 입력이 멈췄어 -> Typeless를 쓰는데 Typeless 입력이 멈췄어</example>
@@ -55,6 +62,20 @@ export const POST_EDIT_OUTPUT_SCHEMA = {
   },
   required: ["correctedText"],
 } as const;
+
+export class PostEditCancelledError extends Error {
+  constructor(message = "Post-edit was cancelled.") {
+    super(message);
+    this.name = "PostEditCancelledError";
+  }
+}
+
+export class PostEditTimeoutError extends Error {
+  constructor() {
+    super(`Post-edit timed out after ${POST_EDIT_TIMEOUT_MS / 1_000} seconds.`);
+    this.name = "PostEditTimeoutError";
+  }
+}
 
 function escapeXml(value: string): string {
   return value
@@ -71,22 +92,30 @@ export function parsePostEditResponse(value: string): string {
   return parsed.correctedText;
 }
 
-export function buildPostEditRequest(text: string): Record<string, unknown> {
+export function buildPostEditRequest(
+  text: string,
+  contextText = "",
+  model: PostEditModel = POST_EDIT_MODEL,
+  reasoningEffort: PostEditReasoningEffort = POST_EDIT_REASONING_EFFORT,
+): Record<string, unknown> {
+  const context = contextText.trim()
+    ? `<editing_context>${escapeXml(contextText)}</editing_context>\n`
+    : "";
   return {
-    model: POST_EDIT_MODEL,
+    model,
     instructions: POST_EDIT_SYSTEM_PROMPT,
     input: [{
       type: "message",
       role: "user",
       content: [{
         type: "input_text",
-        text: `<transcript>${escapeXml(text)}</transcript>`,
+        text: `${context}<transcript>${escapeXml(text)}</transcript>`,
       }],
     }],
     tools: [],
     tool_choice: "auto",
     parallel_tool_calls: false,
-    reasoning: { effort: "max" },
+    reasoning: { effort: reasoningEffort },
     store: false,
     stream: true,
     include: [],
@@ -268,19 +297,54 @@ export class CodexAuthBroker extends EventEmitter {
     }
   }
 
-  async postEdit(text: string): Promise<string> {
+  async postEdit(
+    text: string,
+    signal?: AbortSignal,
+    contextText = "",
+    model: PostEditModel = POST_EDIT_MODEL,
+    reasoningEffort: PostEditReasoningEffort = POST_EDIT_REASONING_EFFORT,
+  ): Promise<string> {
     if (!text) return text;
-    let response = await this.sendDirectPostEdit(text, false);
-    if (response.status === 401) {
-      await response.body?.cancel();
-      this.invalidate();
-      response = await this.sendDirectPostEdit(text, true);
+    const timeoutSignal = AbortSignal.timeout(POST_EDIT_TIMEOUT_MS);
+    const requestSignal = signal
+      ? AbortSignal.any([signal, timeoutSignal])
+      : timeoutSignal;
+    try {
+      requestSignal.throwIfAborted();
+      let response = await this.sendDirectPostEdit(
+        text,
+        contextText,
+        model,
+        reasoningEffort,
+        false,
+        requestSignal,
+      );
+      if (response.status === 401) {
+        await response.body?.cancel();
+        this.invalidate();
+        response = await this.sendDirectPostEdit(
+          text,
+          contextText,
+          model,
+          reasoningEffort,
+          true,
+          requestSignal,
+        );
+      }
+      const body = await response.text();
+      if (!response.ok) {
+        throw new Error(`Direct Responses post-edit failed with HTTP ${response.status}.`);
+      }
+      return parsePostEditSse(body);
+    } catch (error) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof PostEditCancelledError
+          ? signal.reason
+          : new PostEditCancelledError();
+      }
+      if (timeoutSignal.aborted) throw new PostEditTimeoutError();
+      throw error;
     }
-    const body = await response.text();
-    if (!response.ok) {
-      throw new Error(`Direct Responses post-edit failed with HTTP ${response.status}.`);
-    }
-    return parsePostEditSse(body);
   }
 
   invalidate(): void {
@@ -300,8 +364,16 @@ export class CodexAuthBroker extends EventEmitter {
     this.emit("state", state);
   }
 
-  private async sendDirectPostEdit(text: string, forceRefresh: boolean): Promise<Response> {
+  private async sendDirectPostEdit(
+    text: string,
+    contextText: string,
+    model: PostEditModel,
+    reasoningEffort: PostEditReasoningEffort,
+    forceRefresh: boolean,
+    signal: AbortSignal,
+  ): Promise<Response> {
     const token = await this.getToken(forceRefresh);
+    signal.throwIfAborted();
     const accountId = this.lease?.accountId ?? jwtAccountId(token);
     if (!accountId) throw new Error("Codex ChatGPT account ID is unavailable.");
     return fetch(CHATGPT_CODEX_RESPONSES_URL, {
@@ -312,8 +384,8 @@ export class CodexAuthBroker extends EventEmitter {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
       },
-      body: JSON.stringify(buildPostEditRequest(text)),
-      signal: AbortSignal.timeout(75_000),
+      body: JSON.stringify(buildPostEditRequest(text, contextText, model, reasoningEffort)),
+      signal,
     });
   }
 

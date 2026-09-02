@@ -4,6 +4,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import {
+  POST_EDIT_MODELS,
+  POST_EDIT_REASONING_EFFORTS,
+} from "@shared/contracts";
 import type {
   CaptureState,
   CaptureTargetMode,
@@ -447,6 +451,39 @@ function SettingsView({
             <section className="settings-card range-setting">
               <input type="range" min="300" max="2000" step="100" value={snapshot.settings.silenceDurationMs} onChange={(event) => void run(() => getVoiceApi().updateSettings({ silenceDurationMs: Number(event.target.value) }))} />
               <Keycap>{snapshot.settings.silenceDurationMs} ms</Keycap>
+            </section>
+            <h2>Refine</h2>
+            <section className="settings-card refine-setting">
+              <div className="refine-toggle-row">
+                <span><strong>Refine each utterance</strong><small>Correct transcription before insertion. Voice commands stay independent.</small></span>
+                <Toggle checked={snapshot.settings.postEditEnabled} onClick={() => void run(() => getVoiceApi().updateSettings({ postEditEnabled: !snapshot.settings.postEditEnabled }))} label="Refine each utterance" />
+              </div>
+              <div className="refine-options">
+                <label>
+                  <span>Model</span>
+                  <select
+                    value={snapshot.settings.postEditModel}
+                    disabled={!snapshot.settings.postEditEnabled}
+                    onChange={(event) => void run(() => getVoiceApi().updateSettings({
+                      postEditModel: event.target.value as VoiceSnapshot["settings"]["postEditModel"],
+                    }))}
+                  >
+                    {POST_EDIT_MODELS.map((model) => <option key={model} value={model}>{model.replace("gpt-5.6-", "")}</option>)}
+                  </select>
+                </label>
+                <label>
+                  <span>Effort</span>
+                  <select
+                    value={snapshot.settings.postEditReasoningEffort}
+                    disabled={!snapshot.settings.postEditEnabled}
+                    onChange={(event) => void run(() => getVoiceApi().updateSettings({
+                      postEditReasoningEffort: event.target.value as VoiceSnapshot["settings"]["postEditReasoningEffort"],
+                    }))}
+                  >
+                    {POST_EDIT_REASONING_EFFORTS.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                  </select>
+                </label>
+              </div>
             </section>
             <section className="settings-card compact-rows startup-setting">
               <div><span><strong>Launch at login</strong><small>Starts muted in the menu bar</small></span><Toggle checked={snapshot.settings.launchAtLogin} onClick={() => void run(() => getVoiceApi().updateSettings({ launchAtLogin: !snapshot.settings.launchAtLogin }))} label="Launch at login" /></div>

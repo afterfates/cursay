@@ -9,6 +9,7 @@ import type {
 } from "../shared/contracts.js";
 
 const SESSION_ROLLOVER_MS = 270_000;
+const ROLLOVER_RETRY_MS = 15_000;
 const SESSION_START_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_TIMEOUT_MS = 2_000;
 
@@ -19,6 +20,16 @@ class RendererTransportError extends Error {
   ) {
     super(message);
   }
+}
+
+interface TransportSession {
+  socket: WebSocket;
+  started: boolean;
+  forwarded: boolean;
+  expectedClose: boolean;
+  startedEvent: Record<string, unknown> | null;
+  failureCode: DictationTransportFailureCode;
+  closeResolver: (() => void) | null;
 }
 
 function toBase64(buffer: ArrayBuffer): string {
@@ -57,19 +68,19 @@ function parseServerEvent(data: unknown): Record<string, unknown> {
 }
 
 export class RendererDictationTransport {
-  private socket: WebSocket | null = null;
-  private generation = 0;
+  private activeSession: TransportSession | null = null;
+  private standbySession: TransportSession | null = null;
   private sampleRate = 48_000;
   private targetMode: CaptureTargetMode = "configured";
   private targetBundleId: string | undefined;
   private targetContextId: string | undefined;
-  private sessionStarted = false;
-  private expectedClose = false;
+  private activeUtterance = false;
   private stopping = false;
   private starting = false;
   private reconnecting = false;
+  private rolloverInFlight = false;
+  private recoveryInFlight = false;
   private rolloverTimer: ReturnType<typeof setTimeout> | null = null;
-  private closeResolver: (() => void) | null = null;
   private pendingFrames: ArrayBuffer[] = [];
   private pendingBytes = 0;
   private operation: Promise<void> = Promise.resolve();
@@ -77,7 +88,10 @@ export class RendererDictationTransport {
   start(request: StartListeningRequest): Promise<VoiceSnapshot> {
     this.starting = true;
     return this.enqueue(async () => {
-      if (this.sessionStarted && this.socket?.readyState === WebSocket.OPEN) {
+      if (
+        this.activeSession?.started &&
+        this.activeSession.socket.readyState === WebSocket.OPEN
+      ) {
         return ipcRenderer.invoke("voice:get-snapshot") as Promise<VoiceSnapshot>;
       }
       this.sampleRate = request.sampleRate;
@@ -85,9 +99,12 @@ export class RendererDictationTransport {
       this.targetBundleId = request.targetBundleId;
       this.targetContextId = request.targetContextId;
       this.stopping = false;
+      this.reconnecting = false;
+      this.activeUtterance = false;
       this.clearRollover();
       try {
-        return await this.connectWithRefreshRetry(false);
+        const session = await this.connectWithRefreshRetry(false);
+        return await this.activateSession(session);
       } catch (error) {
         const failure = error instanceof RendererTransportError
           ? error
@@ -101,10 +118,19 @@ export class RendererDictationTransport {
   }
 
   stop(): Promise<VoiceSnapshot> {
+    this.stopping = true;
+    this.starting = false;
+    this.reconnecting = false;
+    this.clearRollover();
     return this.enqueue(async () => {
-      this.stopping = true;
-      this.clearRollover();
-      await this.closeCurrent(true);
+      const standby = this.standbySession;
+      this.standbySession = null;
+      if (standby) await this.closeSession(standby, false);
+
+      const active = this.activeSession;
+      if (active) await this.closeSession(active, true);
+      this.activeSession = null;
+      this.activeUtterance = false;
       this.clearPendingFrames();
       this.targetMode = "configured";
       this.targetBundleId = undefined;
@@ -117,12 +143,12 @@ export class RendererDictationTransport {
 
   sendAudio(buffer: ArrayBuffer): void {
     if (this.stopping || buffer.byteLength === 0) return;
-    const socket = this.socket;
-    if (this.sessionStarted && socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "audio.append", audio: toBase64(buffer) }));
+    const session = this.activeSession;
+    if (session?.started && session.socket.readyState === WebSocket.OPEN) {
+      session.socket.send(JSON.stringify({ type: "audio.append", audio: toBase64(buffer) }));
       return;
     }
-    if (this.starting || socket || this.rolloverTimer || this.reconnecting) {
+    if (this.starting || this.reconnecting || session || this.standbySession) {
       this.queueFrame(buffer);
     }
   }
@@ -130,27 +156,43 @@ export class RendererDictationTransport {
   dispose(): void {
     this.stopping = true;
     this.starting = false;
+    this.reconnecting = false;
     this.clearRollover();
-    this.generation += 1;
-    this.socket?.close();
-    this.socket = null;
-    this.sessionStarted = false;
-    this.closeResolver?.();
-    this.closeResolver = null;
+    const sessions = [this.activeSession, this.standbySession];
+    this.activeSession = null;
+    this.standbySession = null;
+    for (const session of sessions) {
+      if (!session) continue;
+      session.expectedClose = true;
+      try {
+        session.socket.close();
+      } catch {
+        // The renderer is shutting down.
+      }
+      session.closeResolver?.();
+      session.closeResolver = null;
+    }
     this.clearPendingFrames();
   }
 
-  private async connectWithRefreshRetry(rollover: boolean): Promise<VoiceSnapshot> {
+  private async connectWithRefreshRetry(
+    rollover: boolean,
+    reconnectMode?: DictationPrepareRequest["reconnectMode"],
+  ): Promise<TransportSession> {
     try {
-      return await this.openSession(false, rollover);
+      return await this.openSession(false, rollover, reconnectMode);
     } catch (error) {
-      if (!(error instanceof RendererTransportError)) throw error;
-      await this.closeCurrent(false);
-      return this.openSession(true, false);
+      return this.openSession(true, rollover, reconnectMode).catch((retryError) => {
+        throw retryError instanceof RendererTransportError ? retryError : error;
+      });
     }
   }
 
-  private async openSession(forceRefresh: boolean, rollover: boolean): Promise<VoiceSnapshot> {
+  private async openSession(
+    forceRefresh: boolean,
+    rollover: boolean,
+    reconnectMode?: DictationPrepareRequest["reconnectMode"],
+  ): Promise<TransportSession> {
     const request: DictationPrepareRequest = {
       sampleRate: this.sampleRate,
       targetMode: this.targetMode,
@@ -158,6 +200,7 @@ export class RendererDictationTransport {
       targetContextId: this.targetContextId,
       forceRefresh,
       rollover,
+      reconnectMode,
     };
     const prepared = await ipcRenderer.invoke(
       "voice:prepare-dictation",
@@ -168,10 +211,15 @@ export class RendererDictationTransport {
     protocols.fill("");
     prepared.connection.protocols[1] = "";
 
-    const generation = ++this.generation;
-    this.socket = socket;
-    this.sessionStarted = false;
-    this.expectedClose = false;
+    const session: TransportSession = {
+      socket,
+      started: false,
+      forwarded: false,
+      expectedClose: false,
+      startedEvent: null,
+      failureCode: "connection-closed",
+      closeResolver: null,
+    };
 
     await new Promise<void>((resolve, reject) => {
       let startupSettled = false;
@@ -188,7 +236,7 @@ export class RendererDictationTransport {
         reject(error);
       };
       const timer = setTimeout(() => {
-        this.expectedClose = true;
+        session.expectedClose = true;
         socket.close();
         settleReject(new RendererTransportError(
           "Dictation session did not start in time.",
@@ -197,115 +245,205 @@ export class RendererDictationTransport {
       }, SESSION_START_TIMEOUT_MS);
 
       socket.addEventListener("open", () => {
-        if (generation !== this.generation) return;
         socket.send(JSON.stringify(prepared.connection.sessionStart));
       }, { once: true });
 
       socket.addEventListener("message", (message) => {
-        if (generation !== this.generation) return;
         let event: Record<string, unknown>;
         try {
           event = parseServerEvent(message.data);
         } catch (error) {
-          const wasEstablished = this.sessionStarted;
           const failure = error instanceof RendererTransportError
             ? error
             : new RendererTransportError("Dictation protocol failed.", "protocol-error");
-          this.expectedClose = true;
+          session.failureCode = failure.code;
+          if (!session.started) settleReject(failure);
           socket.close();
-          settleReject(failure);
-          if (wasEstablished) void this.reportFailure(failure.code);
           return;
         }
 
-        ipcRenderer.send("voice:dictation-event", event);
         if (event.type === "session.started") {
-          this.sessionStarted = true;
+          session.started = true;
+          session.startedEvent = event;
           settleResolve();
-        } else if (event.type === "session.error" && event.fatal === true) {
-          this.expectedClose = true;
+          return;
+        }
+        if (event.type === "session.error" && event.fatal === true) {
+          session.failureCode = "connection-failed";
+          if (!session.started) {
+            settleReject(new RendererTransportError(
+              "The dictation session reported an error.",
+              "connection-failed",
+            ));
+          }
           socket.close();
-          settleReject(new RendererTransportError(
-            "The dictation session reported an error.",
-            "connection-failed",
-          ));
-        } else if (
+          return;
+        }
+        if (
           event.type === "session.updated" &&
           event.session &&
           typeof event.session === "object" &&
           (event.session as { status?: unknown }).status === "closed"
         ) {
           socket.close();
+          return;
+        }
+        if (this.activeSession === session && session.forwarded) {
+          this.forwardServerEvent(event);
         }
       });
 
       socket.addEventListener("error", () => {
-        if (!startupSettled) {
-          this.expectedClose = true;
-          socket.close();
+        session.failureCode = "connection-failed";
+        if (!session.started) {
+          settleReject(new RendererTransportError(
+            "Dictation endpoint rejected the connection.",
+            "connection-failed",
+          ));
         }
-        settleReject(new RendererTransportError(
-          "Dictation endpoint rejected the connection.",
-          "connection-failed",
-        ));
+        socket.close();
       }, { once: true });
 
       socket.addEventListener("close", () => {
-        if (generation !== this.generation) return;
-        const wasExpected = this.expectedClose || this.stopping;
-        this.socket = null;
-        this.sessionStarted = false;
-        this.closeResolver?.();
-        this.closeResolver = null;
+        const wasActive = this.activeSession === session;
+        const wasStandby = this.standbySession === session;
+        if (wasActive) this.activeSession = null;
+        if (wasStandby) this.standbySession = null;
+        session.closeResolver?.();
+        session.closeResolver = null;
         if (!startupSettled) {
           settleReject(new RendererTransportError(
             "Dictation connection closed before the session started.",
-            "connection-closed",
+            session.failureCode,
           ));
-        } else if (!wasExpected) {
-          void this.handleUnexpectedFailure(generation, "connection-closed");
+          return;
+        }
+        if (session.expectedClose || this.stopping) return;
+        if (wasActive) {
+          const standby = this.standbySession;
+          if (standby?.started && standby.socket.readyState === WebSocket.OPEN) {
+            void this.activateSession(standby);
+          } else {
+            void this.recoverUnexpectedSession(session.failureCode);
+          }
+        } else if (wasStandby && this.activeSession) {
+          this.scheduleRollover(ROLLOVER_RETRY_MS);
         }
       }, { once: true });
     });
 
-    const snapshot = await ipcRenderer.invoke("voice:dictation-started") as VoiceSnapshot;
+    return session;
+  }
+
+  private async activateSession(session: TransportSession): Promise<VoiceSnapshot> {
+    if (!session.started || session.socket.readyState !== WebSocket.OPEN) {
+      throw new RendererTransportError(
+        "The replacement dictation session is unavailable.",
+        "connection-closed",
+      );
+    }
+    const previous = this.activeSession;
+    if (this.standbySession === session) this.standbySession = null;
+    this.activeSession = session;
+    session.forwarded = true;
+    this.activeUtterance = false;
+    if (session.startedEvent) {
+      ipcRenderer.send("voice:dictation-event", session.startedEvent);
+    }
     this.flushPendingFrames();
     this.scheduleRollover();
-    return snapshot;
+    if (previous && previous !== session) {
+      void this.closeSession(previous, true);
+    }
+    return ipcRenderer.invoke("voice:dictation-started") as Promise<VoiceSnapshot>;
+  }
+
+  private forwardServerEvent(event: Record<string, unknown>): void {
+    ipcRenderer.send("voice:dictation-event", event);
+    if (event.type === "speech.started" || event.type === "transcript.segment") {
+      this.activeUtterance = true;
+      return;
+    }
+    if (event.type === "transcript.final" || event.type === "transcript.failed") {
+      this.activeUtterance = false;
+      const standby = this.standbySession;
+      if (standby) void this.activateSession(standby);
+    }
   }
 
   private async performRollover(): Promise<void> {
-    if (this.stopping || !this.sessionStarted) return;
+    if (
+      this.stopping ||
+      this.rolloverInFlight ||
+      !this.activeSession?.started ||
+      this.standbySession
+    ) {
+      return;
+    }
+    this.rolloverInFlight = true;
     this.clearRollover();
-    this.sessionStarted = false;
-    this.reconnecting = true;
-    await this.closeCurrent(true);
     try {
-      await this.connectWithRefreshRetry(true);
+      const replacement = await this.connectWithRefreshRetry(true, "planned");
+      if (this.stopping) {
+        await this.closeSession(replacement, false);
+        return;
+      }
+      if (!this.activeSession) {
+        await this.activateSession(replacement);
+        return;
+      }
+      this.standbySession = replacement;
+      if (!this.activeUtterance) await this.activateSession(replacement);
+    } catch {
+      if (this.activeSession && !this.stopping) {
+        this.scheduleRollover(ROLLOVER_RETRY_MS);
+      }
+    } finally {
+      this.rolloverInFlight = false;
+    }
+  }
+
+  private async recoverUnexpectedSession(
+    code: DictationTransportFailureCode,
+  ): Promise<void> {
+    if (this.stopping || this.activeSession || this.recoveryInFlight) return;
+    this.recoveryInFlight = true;
+    this.clearRollover();
+    this.reconnecting = true;
+    try {
+      const replacement = await this.connectWithRefreshRetry(true, "recovery");
+      if (this.stopping) {
+        await this.closeSession(replacement, false);
+        return;
+      }
+      if (this.activeSession) {
+        await this.closeSession(replacement, false);
+        return;
+      }
+      await this.activateSession(replacement);
     } catch (error) {
       const failure = error instanceof RendererTransportError
         ? error
-        : new RendererTransportError("Dictation rollover failed.", "connection-failed");
+        : new RendererTransportError("Dictation reconnection failed.", code);
       await this.reportFailure(failure.code);
       this.clearPendingFrames();
     } finally {
       this.reconnecting = false;
+      this.recoveryInFlight = false;
     }
   }
 
-  private async closeCurrent(graceful: boolean): Promise<void> {
-    const socket = this.socket;
-    if (!socket) return;
-    this.expectedClose = true;
-    this.sessionStarted = false;
-
+  private async closeSession(
+    session: TransportSession,
+    graceful: boolean,
+  ): Promise<void> {
+    session.expectedClose = true;
+    const socket = session.socket;
     if (!graceful || socket.readyState !== WebSocket.OPEN) {
-      this.generation += 1;
-      this.socket = null;
       try {
         socket.close();
       } catch {
-        // The generation guard has already detached this socket.
+        // The session is already detached.
       }
       return;
     }
@@ -316,45 +454,36 @@ export class RendererDictationTransport {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.closeResolver = null;
+        if (session.closeResolver === finish) session.closeResolver = null;
         resolve();
       };
-      this.closeResolver = finish;
+      session.closeResolver = finish;
       const timer = setTimeout(() => {
         socket.close();
         finish();
       }, SESSION_CLOSE_TIMEOUT_MS);
       socket.send(JSON.stringify({ type: "session.close" }));
     });
-    if (this.socket === socket) {
-      this.generation += 1;
-      this.socket = null;
+    try {
       socket.close();
+    } catch {
+      // The close handshake already completed.
     }
-  }
-
-  private async handleUnexpectedFailure(
-    generation: number,
-    code: DictationTransportFailureCode,
-  ): Promise<void> {
-    if (generation !== this.generation || this.expectedClose || this.stopping) return;
-    this.clearRollover();
-    await this.reportFailure(code);
   }
 
   private async reportFailure(code: DictationTransportFailureCode): Promise<void> {
     try {
       await ipcRenderer.invoke("voice:dictation-failed", code);
     } catch {
-      // The renderer is already failing closed; do not leak transport internals.
+      // Capture is already failing closed.
     }
   }
 
-  private scheduleRollover(): void {
+  private scheduleRollover(delay = SESSION_ROLLOVER_MS): void {
     this.clearRollover();
     this.rolloverTimer = setTimeout(() => {
-      void this.enqueue(() => this.performRollover());
-    }, SESSION_ROLLOVER_MS);
+      void this.performRollover();
+    }, delay);
   }
 
   private clearRollover(): void {

@@ -18,6 +18,7 @@ describe("CaptureStateMachine", () => {
       targetMode: "pinned",
       targetBundleId: "com.openai.codex",
       targetContextId: "target-1",
+      targetBinding: "foreground",
     });
 
     machine.acceptLifecycle({ sessionId: 1, status: "active" });
@@ -57,6 +58,64 @@ describe("CaptureStateMachine", () => {
       targetBundleId: null,
       targetContextId: null,
     });
+  });
+
+  it("tracks target metadata, background pinning, and invalidation in the central state", () => {
+    const machine = new CaptureStateMachine();
+    const context = "123e4567-e89b-42d3-a456-426614174000";
+    const started = machine.handlePushToTalk({
+      state: "down",
+      targetMode: "pinned",
+      targetBundleId: "com.openai.codex",
+      targetContextId: context,
+      targetDisplayName: "Codex",
+      targetBundlePath: "/Applications/Codex.app",
+      targetBinding: "foreground",
+      timestampMs: 1_000,
+    });
+    expect(started.state).toMatchObject({
+      targetDisplayName: "Codex",
+      targetBinding: "foreground",
+      targetBindingReason: null,
+      targetIconDataUrl: null,
+    });
+
+    const background = machine.acceptTargetBinding({
+      targetContextId: context,
+      binding: "background",
+      reason: null,
+      timestampMs: 1_100,
+    });
+    expect(background.state.targetBinding).toBe("background");
+
+    const withIcon = machine.setTargetIcon(context, "data:image/png;base64,aWNvbg==");
+    expect(withIcon.state.targetIconDataUrl).toBe("data:image/png;base64,aWNvbg==");
+    const staleIcon = machine.setTargetIcon(
+      "223e4567-e89b-42d3-a456-426614174000",
+      "data:image/png;base64,c3RhbGU=",
+    );
+    expect(staleIcon.changed).toBe(false);
+    expect(staleIcon.state.targetIconDataUrl).toBe("data:image/png;base64,aWNvbg==");
+
+    const invalid = machine.acceptTargetBinding({
+      targetContextId: context,
+      binding: "invalid",
+      reason: "input-unavailable",
+      timestampMs: 1_200,
+    });
+    expect(invalid.state).toMatchObject({
+      targetBinding: "invalid",
+      targetBindingReason: "input-unavailable",
+    });
+
+    const stale = machine.acceptTargetBinding({
+      targetContextId: "223e4567-e89b-42d3-a456-426614174000",
+      binding: "foreground",
+      reason: null,
+      timestampMs: 1_300,
+    });
+    expect(stale.changed).toBe(false);
+    expect(stale.state.targetBinding).toBe("invalid");
   });
 
   it("stops a held Fn session on release even while start is still completing", () => {
@@ -134,7 +193,42 @@ describe("CaptureStateMachine", () => {
       phase: "error",
       mode: null,
       targetBundleId: null,
+      targetBinding: "none",
       error: "transport failed",
+    });
+  });
+
+  it("keeps invalid target presentation visible after capture resources stop", () => {
+    const machine = new CaptureStateMachine();
+    const context = "123e4567-e89b-42d3-a456-426614174000";
+    machine.handlePushToTalk({
+      state: "down",
+      targetMode: "pinned",
+      targetBundleId: "com.openai.codex",
+      targetContextId: context,
+      targetDisplayName: "Codex",
+      targetBinding: "foreground",
+      timestampMs: 1_000,
+    });
+    machine.setTargetIcon(context, "data:image/png;base64,aWNvbg==");
+    machine.acceptLifecycle({ sessionId: 1, status: "active" });
+    machine.acceptTargetBinding({
+      targetContextId: context,
+      binding: "invalid",
+      reason: "process-terminated",
+      timestampMs: 1_100,
+    });
+    machine.fail("Codex 앱이 종료되어 연결이 끊겼습니다.");
+    const stopped = machine.acceptLifecycle({ sessionId: 1, status: "stopped" });
+
+    expect(stopped.state).toMatchObject({
+      phase: "error",
+      targetBundleId: "com.openai.codex",
+      targetContextId: null,
+      targetDisplayName: "Codex",
+      targetIconDataUrl: "data:image/png;base64,aWNvbg==",
+      targetBinding: "invalid",
+      targetBindingReason: "process-terminated",
     });
   });
 });

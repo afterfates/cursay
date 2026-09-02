@@ -9,10 +9,12 @@ import type {
   DictationPrepareResult,
   DictationTransportFailureCode,
   PushToTalkEvent,
+  TargetBindingEvent,
   SettingsPatch,
   TranscriptEntry,
   VoiceSnapshot,
   MicrophonePermissionState,
+  PostProcessingState,
 } from "../../shared/contracts.js";
 import { createInitialSnapshot } from "../../shared/contracts.js";
 import {
@@ -31,10 +33,37 @@ import {
   type TranscriptUpdate,
 } from "../../shared/transcript-assembler.js";
 import { ActionBridge } from "./ActionBridge.js";
-import { CodexAuthBroker } from "./CodexAuthBroker.js";
+import {
+  CodexAuthBroker,
+  POST_EDIT_TIMEOUT_MS,
+  PostEditCancelledError,
+  PostEditTimeoutError,
+} from "./CodexAuthBroker.js";
 import { SettingsStore } from "./SettingsStore.js";
 
 const DICTATION_URL = "wss://chatgpt.com/backend-api/dictation/stream";
+
+interface PostProcessingOperation {
+  id: string;
+  controller: AbortController;
+}
+
+type RefinementResultState = Exclude<PostProcessingState, "idle" | "correcting">;
+
+interface RefinementOutcome {
+  state: RefinementResultState;
+  text: string;
+  error: string | null;
+}
+
+interface PendingRefinement {
+  sourceText: string;
+  controller: AbortController;
+  promise: Promise<RefinementOutcome>;
+  settled: boolean;
+}
+
+const REFINEMENT_CONTEXT_LIMIT = 6_000;
 
 export class VoiceController extends EventEmitter {
   private snapshot: VoiceSnapshot;
@@ -47,10 +76,17 @@ export class VoiceController extends EventEmitter {
     consumedThroughText: string;
     status: CommandLogEntry["status"];
   }>();
+  private readonly refinementScanTextByUtterance = new Map<string, string>();
+  private readonly pendingRefinementByUtterance = new Map<string, PendingRefinement>();
   private sessionTargetBundleIds: string[] | null = null;
   private sessionTargetContextId: string | null = null;
   private sessionTargetMode: CaptureTargetMode = "configured";
+  private refinementContextText: string | null = null;
+  private refinementContextPromise: Promise<string> | null = null;
+  private refinementContextEpoch = 0;
   private operation: Promise<void> = Promise.resolve();
+  private activePostProcessing: PostProcessingOperation | null = null;
+  private postProcessingResetTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly settingsStore: SettingsStore,
@@ -65,6 +101,9 @@ export class VoiceController extends EventEmitter {
     });
     this.actionBridge.on("push-to-talk", (event: PushToTalkEvent) => {
       this.emit("push-to-talk", event);
+    });
+    this.actionBridge.on("target-binding", (event: TargetBindingEvent) => {
+      this.emit("target-binding", event);
     });
   }
 
@@ -84,10 +123,12 @@ export class VoiceController extends EventEmitter {
   async prepareDictation(request: DictationPrepareRequest): Promise<DictationPrepareResult> {
     let result: DictationPrepareResult | null = null;
     await this.enqueue(async () => {
-      const retrying = request.forceRefresh && this.snapshot.phase === "connecting";
+      const retryingInitialConnection = request.forceRefresh &&
+        !request.rollover &&
+        this.snapshot.phase === "connecting";
       if (
         !request.rollover &&
-        !retrying &&
+        !retryingInitialConnection &&
         this.snapshot.phase !== "disabled" &&
         this.snapshot.phase !== "error"
       ) {
@@ -103,18 +144,21 @@ export class VoiceController extends EventEmitter {
         throw new Error("Local Whisper runtime is not installed yet. Select CODEX STREAM.");
       }
       try {
-        this.snapshot.phase = "connecting";
-        this.snapshot.error = null;
-        if (!retrying) {
-          if (!request.rollover) this.resetStreamingState();
+        const visibleConnection = !request.rollover || request.reconnectMode === "recovery";
+        if (visibleConnection) {
+          this.snapshot.phase = "connecting";
+          this.snapshot.error = null;
+        }
+        if (!request.forceRefresh) {
           if (!request.rollover) {
+            this.resetStreamingState();
             this.setSessionTarget(
               request.targetMode ?? "configured",
               request.targetBundleId,
               request.targetContextId,
             );
+            this.snapshot.sessionStartedAt = null;
           }
-          this.snapshot.sessionStartedAt = null;
           if (request.rollover) this.snapshot.reconnectCount += 1;
         }
         this.publish();
@@ -131,7 +175,7 @@ export class VoiceController extends EventEmitter {
           snapshot: this.getSnapshot(),
         };
       } catch (error) {
-        this.fail(error);
+        if (!request.rollover) this.fail(error);
         throw error;
       }
     });
@@ -184,6 +228,7 @@ export class VoiceController extends EventEmitter {
   }
 
   async stop(): Promise<VoiceSnapshot> {
+    this.cancelPendingAction("Voice capture was stopped.");
     await this.enqueue(async () => {
       if (this.snapshot.phase === "disabled") return;
       this.snapshot.phase = "closing";
@@ -200,7 +245,11 @@ export class VoiceController extends EventEmitter {
   }
 
   async updateSettings(patch: SettingsPatch): Promise<VoiceSnapshot> {
+    const correctionWasEnabled = this.snapshot.settings.postEditEnabled;
     this.snapshot.settings = await this.settingsStore.patch(patch);
+    if (correctionWasEnabled && !this.snapshot.settings.postEditEnabled) {
+      this.cancelPendingAction("Live correction was disabled.");
+    }
     this.publish();
     return this.getSnapshot();
   }
@@ -245,13 +294,40 @@ export class VoiceController extends EventEmitter {
   }
 
   async dispose(): Promise<void> {
+    this.cancelPendingAction("Voice Control was closed.");
+    this.clearPostProcessingResetTimer();
     await this.actionBridge.dispose();
     await this.authBroker.dispose();
+  }
+
+  cancelPendingAction(message = "Voice action was cancelled."): boolean {
+    const operation = this.activePostProcessing;
+    const pending = [...this.pendingRefinementByUtterance.values()];
+    if (!operation && pending.length === 0) return false;
+    this.activePostProcessing = null;
+    this.pendingRefinementByUtterance.clear();
+    const controllers = new Set([
+      ...pending.map((item) => item.controller),
+      ...operation ? [operation.controller] : [],
+    ]);
+    for (const controller of controllers) {
+      if (!controller.signal.aborted) {
+        controller.abort(new PostEditCancelledError(message));
+      }
+    }
+    this.clearPostProcessingResetTimer();
+    this.snapshot.postProcessing = false;
+    this.snapshot.postProcessingState = "cancelled";
+    this.snapshot.postProcessingStartedAt = null;
+    this.publish();
+    this.schedulePostProcessingReset("cancelled", 800);
+    return true;
   }
 
   private async handleDictationEvent(event: DictationEvent): Promise<void> {
     switch (event.type) {
       case "session.started":
+        this.beginTransportSession();
         this.snapshot.deliveryMode = (
           event as Extract<DictationEvent, { session: unknown }>
         ).session.config.transcript_delivery_mode;
@@ -268,13 +344,25 @@ export class VoiceController extends EventEmitter {
       case "transcript.segment": {
         const segment = this.assembler.ingest(event);
         const sourceText = typeof event.text === "string" ? event.text : segment?.text ?? "";
-        if (segment) await this.routeSegment(segment, sourceText);
+        if (segment) {
+          if (this.snapshot.settings.postEditEnabled) {
+            await this.routeRefinedSegment(segment, sourceText);
+          } else {
+            await this.routeSegment(segment, sourceText);
+          }
+        }
         this.publish();
         return;
       }
       case "transcript.final": {
         const final = this.assembler.ingest(event);
-        if (final) await this.routeFinal(final);
+        if (final) {
+          if (this.snapshot.settings.postEditEnabled) {
+            await this.routeRefinedFinal(final);
+          } else {
+            await this.routeFinal(final);
+          }
+        }
         if (this.snapshot.phase !== "error") this.snapshot.phase = "listening";
         this.publish();
         return;
@@ -368,6 +456,212 @@ export class VoiceController extends EventEmitter {
       text: segment.text,
       createdAt: Date.now(),
       stage: "segment",
+      route,
+      targetMode: this.sessionTargetMode,
+    });
+  }
+
+  private async routeRefinedSegment(
+    segment: TranscriptUpdate,
+    sourceText: string,
+  ): Promise<void> {
+    const delivered = this.deliveredTextByUtterance.get(segment.utteranceId) ?? "";
+    const scanned = this.refinementScanTextByUtterance.get(segment.utteranceId) ?? delivered;
+    const difference = appendOnlyDifference(scanned, segment.text);
+    const commandCandidate = difference?.trim() ?? "";
+    const sourceCandidate = sourceText.trim();
+    const candidates = [...new Set([commandCandidate, sourceCandidate])].filter(Boolean);
+    const matched = difference === null
+      ? null
+      : candidates.reduce<ReturnType<CommandRouter["route"]>>(
+          (result, candidate) => result ?? this.router.route(
+            candidate,
+            this.snapshot.settings.commands,
+          ),
+          null,
+        );
+
+    if (matched) {
+      let status: CommandLogEntry["status"] = "blocked";
+      let prefixRoute: TranscriptEntry["route"] | null = null;
+
+      if (matched.command.consumeTranscript) {
+        const prefix = appendOnlyDifference(delivered, scanned);
+        if (prefix?.trim()) {
+          prefixRoute = await this.commitRefinedSlice(
+            segment.utteranceId,
+            prefix,
+            scanned,
+            false,
+          );
+        }
+        if (prefixRoute !== "blocked") {
+          status = await this.runCommand(matched.command);
+        }
+        this.cancelUtteranceRefinement(segment.utteranceId, "Command boundary reached.");
+        this.deliveredTextByUtterance.set(segment.utteranceId, segment.text);
+        this.refinementScanTextByUtterance.set(segment.utteranceId, segment.text);
+      } else {
+        status = await this.runCommand(matched.command);
+        const spoken = appendOnlyDifference(delivered, segment.text);
+        if (spoken !== null && spoken.trim()) {
+          this.refinementScanTextByUtterance.set(segment.utteranceId, segment.text);
+          this.primeRefinement(segment.utteranceId, spoken);
+          prefixRoute = await this.commitRefinedSlice(
+            segment.utteranceId,
+            spoken,
+            segment.text,
+            false,
+          );
+        }
+      }
+
+      this.segmentCommandByUtterance.set(segment.utteranceId, {
+        commandId: matched.command.id,
+        consumeTranscript: matched.command.consumeTranscript,
+        consumedThroughText: segment.text,
+        status,
+      });
+      this.upsertTranscript({
+        id: randomUUID(),
+        utteranceId: segment.utteranceId,
+        text: matched.command.consumeTranscript ? "" : segment.text,
+        createdAt: Date.now(),
+        stage: "segment",
+        route: status === "executed" && prefixRoute !== "blocked" ? "command" : "blocked",
+        targetMode: this.sessionTargetMode,
+        commandId: matched.command.id,
+      });
+      return;
+    }
+
+    if (
+      difference !== null &&
+      candidates.some((candidate) => this.couldBecomeCommand(candidate))
+    ) {
+      this.upsertTranscript({
+        id: randomUUID(),
+        utteranceId: segment.utteranceId,
+        text: segment.text,
+        createdAt: Date.now(),
+        stage: "segment",
+        route: "preview",
+        targetMode: this.sessionTargetMode,
+      });
+      return;
+    }
+
+    const uncommitted = appendOnlyDifference(delivered, segment.text);
+    if (uncommitted === null) {
+      this.cancelUtteranceRefinement(segment.utteranceId, "Transcript revision diverged.");
+      this.refinementScanTextByUtterance.set(segment.utteranceId, segment.text);
+    } else {
+      this.refinementScanTextByUtterance.set(segment.utteranceId, segment.text);
+      if (uncommitted.trim()) this.primeRefinement(segment.utteranceId, uncommitted);
+    }
+    this.upsertTranscript({
+      id: randomUUID(),
+      utteranceId: segment.utteranceId,
+      text: segment.text,
+      createdAt: Date.now(),
+      stage: "segment",
+      route: "preview",
+      targetMode: this.sessionTargetMode,
+    });
+  }
+
+  private async routeRefinedFinal(final: TranscriptUpdate): Promise<void> {
+    this.snapshot.utteranceCount += 1;
+    const segmentCommand = this.segmentCommandByUtterance.get(final.utteranceId);
+    if (segmentCommand) {
+      this.segmentCommandByUtterance.delete(final.utteranceId);
+      const command = this.snapshot.settings.commands.find(
+        (candidate) => candidate.id === segmentCommand.commandId,
+      );
+      const continuation = appendOnlyDifference(
+        segmentCommand.consumedThroughText,
+        final.text,
+      ) ?? (command ? this.extractLeadingCommandContinuation(final.text, command) : null);
+      let route: TranscriptEntry["route"] = segmentCommand.status === "executed"
+        ? "command"
+        : "blocked";
+      if (continuation?.trim()) {
+        route = await this.commitRefinedSlice(
+          final.utteranceId,
+          continuation,
+          final.text,
+          true,
+        );
+      } else {
+        this.cancelUtteranceRefinement(final.utteranceId, "Utterance completed.");
+        this.deliveredTextByUtterance.set(final.utteranceId, final.text);
+        this.refinementScanTextByUtterance.set(final.utteranceId, final.text);
+      }
+      this.upsertTranscript({
+        id: randomUUID(),
+        utteranceId: final.utteranceId,
+        text: continuation?.trim() ?? "",
+        createdAt: Date.now(),
+        stage: "final",
+        route,
+        targetMode: this.sessionTargetMode,
+        commandId: segmentCommand.commandId,
+      });
+      return;
+    }
+
+    const matched = this.router.route(final.text, this.snapshot.settings.commands);
+    if (matched) {
+      this.cancelUtteranceRefinement(final.utteranceId, "Final result is a command.");
+      const status = await this.runCommand(matched.command);
+      let route: TranscriptEntry["route"] = status === "executed" ? "command" : "blocked";
+      if (!matched.command.consumeTranscript) {
+        this.primeRefinement(final.utteranceId, final.text);
+        route = await this.commitRefinedSlice(
+          final.utteranceId,
+          final.text,
+          final.text,
+          true,
+        );
+      } else {
+        this.deliveredTextByUtterance.set(final.utteranceId, final.text);
+        this.refinementScanTextByUtterance.set(final.utteranceId, final.text);
+      }
+      this.upsertTranscript({
+        id: randomUUID(),
+        utteranceId: final.utteranceId,
+        text: matched.command.consumeTranscript ? "" : final.text,
+        createdAt: Date.now(),
+        stage: "final",
+        route,
+        targetMode: this.sessionTargetMode,
+        commandId: matched.command.id,
+      });
+      return;
+    }
+
+    const delivered = this.deliveredTextByUtterance.get(final.utteranceId) ?? "";
+    const source = appendOnlyDifference(delivered, final.text);
+    let route: TranscriptEntry["route"] = "blocked";
+    if (source !== null) {
+      this.primeRefinement(final.utteranceId, source);
+      route = await this.commitRefinedSlice(
+        final.utteranceId,
+        source,
+        final.text,
+        true,
+      );
+    } else {
+      this.cancelUtteranceRefinement(final.utteranceId, "Final transcript diverged.");
+      this.deliveredTextByUtterance.set(final.utteranceId, final.text);
+      this.refinementScanTextByUtterance.set(final.utteranceId, final.text);
+    }
+    this.upsertTranscript({
+      id: randomUUID(),
+      utteranceId: final.utteranceId,
+      text: final.text,
+      createdAt: Date.now(),
+      stage: "final",
       route,
       targetMode: this.sessionTargetMode,
     });
@@ -469,6 +763,217 @@ export class VoiceController extends EventEmitter {
     });
   }
 
+  private primeRefinement(
+    utteranceId: string,
+    sourceText: string,
+  ): PendingRefinement | null {
+    const clean = sourceText.trim();
+    if (!clean || !this.snapshot.settings.postEditEnabled) return null;
+    const current = this.pendingRefinementByUtterance.get(utteranceId);
+    if (current?.sourceText === clean) return current;
+    if (current && !current.controller.signal.aborted) {
+      current.controller.abort(new PostEditCancelledError("A newer transcript revision arrived."));
+    }
+
+    const controller = new AbortController();
+    const pending: PendingRefinement = {
+      sourceText: clean,
+      controller,
+      promise: Promise.resolve({
+        state: "cancelled" as const,
+        text: clean,
+        error: null,
+      }),
+      settled: false,
+    };
+    pending.promise = (async (): Promise<RefinementOutcome> => {
+      try {
+        const context = await this.getRefinementContext(controller.signal);
+        controller.signal.throwIfAborted();
+        const corrected = await this.authBroker.postEdit(
+          clean,
+          controller.signal,
+          context,
+          this.snapshot.settings.postEditModel,
+          this.snapshot.settings.postEditReasoningEffort,
+        );
+        controller.signal.throwIfAborted();
+        return {
+          state: "succeeded",
+          text: corrected.trim() || clean,
+          error: null,
+        };
+      } catch (error) {
+        if (controller.signal.aborted || error instanceof PostEditCancelledError) {
+          return { state: "cancelled", text: clean, error: null };
+        }
+        if (error instanceof PostEditTimeoutError) {
+          return { state: "timed-out", text: clean, error: error.message };
+        }
+        return {
+          state: "failed",
+          text: clean,
+          error: error instanceof Error ? error.message : "Live correction failed.",
+        };
+      }
+    })().then((outcome) => {
+      pending.settled = true;
+      return outcome;
+    });
+    this.pendingRefinementByUtterance.set(utteranceId, pending);
+    return pending;
+  }
+
+  private async commitRefinedSlice(
+    utteranceId: string,
+    sourceText: string,
+    throughText: string,
+    final: boolean,
+  ): Promise<TranscriptEntry["route"]> {
+    const clean = sourceText.trim();
+    if (!clean) {
+      this.deliveredTextByUtterance.set(utteranceId, throughText);
+      this.refinementScanTextByUtterance.set(utteranceId, throughText);
+      return this.snapshot.settings.outputMode === "scratch" ? "scratch" : "inserted";
+    }
+
+    let refined: string;
+    try {
+      refined = await this.resolveRefinedText(utteranceId, clean);
+    } catch (error) {
+      if (error instanceof PostEditCancelledError) return "blocked";
+      refined = clean;
+    }
+
+    if (
+      this.sessionTargetMode === "configured" &&
+      this.snapshot.settings.outputMode === "scratch" &&
+      !this.sessionTargetBundleIds
+    ) {
+      this.snapshot.scratchText = appendUtterance(this.snapshot.scratchText, refined);
+      this.deliveredTextByUtterance.set(utteranceId, throughText);
+      this.refinementScanTextByUtterance.set(utteranceId, throughText);
+      this.recordRefinementContext(refined);
+      return "scratch";
+    }
+
+    try {
+      const targets = this.resolveTargetBundleIds(this.snapshot.settings.targetBundleIds);
+      await this.actionBridge.insertText(
+        `${refined}${final ? " " : ""}`,
+        targets,
+        this.sessionTargetContextId ?? undefined,
+        this.sessionTargetMode,
+      );
+      this.deliveredTextByUtterance.set(utteranceId, throughText);
+      this.refinementScanTextByUtterance.set(utteranceId, throughText);
+      this.recordRefinementContext(refined);
+      return "inserted";
+    } catch {
+      return "blocked";
+    }
+  }
+
+  private async resolveRefinedText(
+    utteranceId: string,
+    sourceText: string,
+  ): Promise<string> {
+    const pending = this.primeRefinement(utteranceId, sourceText);
+    if (!pending) return sourceText;
+
+    let operation: PostProcessingOperation | null = null;
+    if (!pending.settled) {
+      this.clearPostProcessingResetTimer();
+      operation = { id: randomUUID(), controller: pending.controller };
+      this.activePostProcessing = operation;
+      this.snapshot.postProcessing = true;
+      this.snapshot.postProcessingState = "correcting";
+      this.snapshot.postProcessingStartedAt = Date.now();
+      this.snapshot.error = null;
+      this.publish();
+    }
+
+    const outcome = await pending.promise;
+    if (this.pendingRefinementByUtterance.get(utteranceId) === pending) {
+      this.pendingRefinementByUtterance.delete(utteranceId);
+    }
+    if (operation && this.isPostProcessingCurrent(operation)) {
+      this.finishPostProcessing(operation, outcome.state);
+    }
+
+    if (outcome.state === "cancelled") {
+      throw new PostEditCancelledError();
+    }
+    if (outcome.state === "timed-out") {
+      this.snapshot.error = `Live correction exceeded ${POST_EDIT_TIMEOUT_MS / 1_000} seconds. Raw transcript was inserted.`;
+      this.publish();
+    } else if (outcome.state === "failed") {
+      this.snapshot.error = `${outcome.error ?? "Live correction failed."} Raw transcript was inserted.`;
+      this.publish();
+    }
+    return outcome.text;
+  }
+
+  private async getRefinementContext(signal: AbortSignal): Promise<string> {
+    if (this.refinementContextText !== null) {
+      return this.refinementContextText.slice(-REFINEMENT_CONTEXT_LIMIT);
+    }
+    const epoch = this.refinementContextEpoch;
+    if (!this.refinementContextPromise) {
+      if (this.snapshot.settings.outputMode === "scratch" && !this.sessionTargetBundleIds) {
+        this.refinementContextPromise = Promise.resolve(this.snapshot.scratchText);
+      } else if (this.sessionTargetContextId) {
+        const targets = this.resolveTargetBundleIds(this.snapshot.settings.targetBundleIds);
+        this.refinementContextPromise = this.actionBridge.readText(
+          targets,
+          this.sessionTargetContextId,
+        ).catch(() => "");
+      } else {
+        this.refinementContextPromise = Promise.resolve("");
+      }
+    }
+    const context = (await this.refinementContextPromise).slice(-REFINEMENT_CONTEXT_LIMIT);
+    signal.throwIfAborted();
+    if (epoch === this.refinementContextEpoch) this.refinementContextText = context;
+    return epoch === this.refinementContextEpoch ? context : "";
+  }
+
+  private recordRefinementContext(text: string): void {
+    const current = this.refinementContextText ?? "";
+    this.refinementContextText = appendUtterance(current, text).slice(-REFINEMENT_CONTEXT_LIMIT);
+  }
+
+  private invalidateRefinementContext(): void {
+    this.refinementContextEpoch += 1;
+    this.refinementContextText = null;
+    this.refinementContextPromise = null;
+  }
+
+  private cancelUtteranceRefinement(utteranceId: string, message: string): void {
+    const pending = this.pendingRefinementByUtterance.get(utteranceId);
+    if (!pending) return;
+    this.pendingRefinementByUtterance.delete(utteranceId);
+    if (!pending.controller.signal.aborted) {
+      pending.controller.abort(new PostEditCancelledError(message));
+    }
+  }
+
+  private extractLeadingCommandContinuation(
+    text: string,
+    command: CommandDefinition,
+  ): string | null {
+    const clean = text.trim();
+    const folded = clean.toLocaleLowerCase();
+    for (const phrase of command.phrases) {
+      const candidate = phrase.trim();
+      if (!candidate || !folded.startsWith(candidate.toLocaleLowerCase())) continue;
+      const boundary = clean.slice(candidate.length, candidate.length + 1);
+      if (boundary && !/[\s,.;:!?…。，、！？]/u.test(boundary)) continue;
+      return clean.slice(candidate.length).replace(/^[\s,.;:!?…。，、！？]+/u, "");
+    }
+    return null;
+  }
+
   private async commitTranscript(
     update: TranscriptUpdate,
     final: boolean,
@@ -556,32 +1061,6 @@ export class VoiceController extends EventEmitter {
     let status: CommandLogEntry["status"] = "executed";
     const targets = this.resolveTargetBundleIds(command.targetBundleIds);
     const targetContextId = this.sessionTargetContextId ?? undefined;
-    const shouldPostEdit = command.action.key === "return" && Boolean(targetContextId);
-
-    if (shouldPostEdit) {
-      this.snapshot.postProcessing = true;
-      this.publish();
-      try {
-        const originalText = await this.actionBridge.readText(
-          targets,
-          targetContextId!,
-        );
-        if (originalText) {
-          const correctedText = await this.authBroker.postEdit(originalText);
-          if (correctedText !== originalText) {
-            await this.actionBridge.replaceText(
-              correctedText,
-              targets,
-              targetContextId!,
-            );
-          }
-        }
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : "Post-edit failed.";
-        this.snapshot.error = `${detail} Original text was sent.`;
-      }
-    }
-
     try {
       await this.actionBridge.execute(
         command,
@@ -589,13 +1068,10 @@ export class VoiceController extends EventEmitter {
         targetContextId,
         this.sessionTargetMode,
       );
+      if (command.action.key === "return") this.invalidateRefinementContext();
     } catch {
       status = "blocked";
-    } finally {
-      if (shouldPostEdit) {
-        this.snapshot.postProcessing = false;
-        this.publish();
-      }
+      this.snapshot.error = "The voice command could not be sent to the captured target.";
     }
     this.snapshot.commandLog.unshift({
       id: randomUUID(),
@@ -605,6 +1081,53 @@ export class VoiceController extends EventEmitter {
     });
     this.snapshot.commandLog = this.snapshot.commandLog.slice(0, 20);
     return status;
+  }
+
+  private isPostProcessingCurrent(operation: PostProcessingOperation): boolean {
+    return this.activePostProcessing?.id === operation.id &&
+      !operation.controller.signal.aborted;
+  }
+
+  private finishPostProcessing(
+    operation: PostProcessingOperation,
+    result: Exclude<PostProcessingState, "idle" | "correcting">,
+  ): void {
+    if (this.activePostProcessing?.id !== operation.id) return;
+    this.activePostProcessing = null;
+    this.snapshot.postProcessing = false;
+    this.snapshot.postProcessingState = result;
+    this.snapshot.postProcessingStartedAt = null;
+    this.publish();
+    this.schedulePostProcessingReset(
+      result,
+      result === "succeeded" ? 700 : 1_800,
+    );
+  }
+
+  private schedulePostProcessingReset(
+    expected: Exclude<PostProcessingState, "idle" | "correcting">,
+    milliseconds: number,
+  ): void {
+    this.clearPostProcessingResetTimer();
+    this.postProcessingResetTimer = setTimeout(() => {
+      this.postProcessingResetTimer = null;
+      if (
+        this.snapshot.postProcessing ||
+        this.snapshot.postProcessingState !== expected
+      ) {
+        return;
+      }
+      this.snapshot.postProcessingState = "idle";
+      this.publish();
+    }, milliseconds);
+    this.postProcessingResetTimer.unref();
+  }
+
+  private clearPostProcessingResetTimer(): void {
+    if (this.postProcessingResetTimer) {
+      clearTimeout(this.postProcessingResetTimer);
+      this.postProcessingResetTimer = null;
+    }
   }
 
   private upsertTranscript(entry: TranscriptEntry): void {
@@ -620,13 +1143,33 @@ export class VoiceController extends EventEmitter {
   }
 
   private resetStreamingState(): void {
+    this.clearPostProcessingResetTimer();
+    for (const pending of this.pendingRefinementByUtterance.values()) {
+      if (!pending.controller.signal.aborted) {
+        pending.controller.abort(new PostEditCancelledError("Dictation state was reset."));
+      }
+    }
+    this.pendingRefinementByUtterance.clear();
+    this.activePostProcessing = null;
+    this.snapshot.postProcessing = false;
+    this.snapshot.postProcessingState = "idle";
+    this.snapshot.postProcessingStartedAt = null;
     this.assembler.reset();
     this.deliveredTextByUtterance.clear();
+    this.refinementScanTextByUtterance.clear();
     this.segmentCommandByUtterance.clear();
     this.router.reset();
     this.sessionTargetBundleIds = null;
     this.sessionTargetContextId = null;
     this.sessionTargetMode = "configured";
+    this.invalidateRefinementContext();
+  }
+
+  private beginTransportSession(): void {
+    this.assembler.reset();
+    this.deliveredTextByUtterance.clear();
+    this.segmentCommandByUtterance.clear();
+    this.refinementScanTextByUtterance.clear();
   }
 
   private setSessionTarget(
@@ -668,6 +1211,7 @@ export class VoiceController extends EventEmitter {
   }
 
   private fail(error: unknown): void {
+    this.cancelPendingAction("Voice capture failed.");
     this.snapshot.phase = "error";
     this.snapshot.error = error instanceof Error ? error.message : "Cursay stopped unexpectedly.";
     this.publish();

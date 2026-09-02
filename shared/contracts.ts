@@ -23,6 +23,28 @@ export type MicrophonePermissionState =
 export type OutputMode = "scratch" | "codex";
 export type ProviderMode = "codex-stream" | "local-whisper";
 export type ManagerScreen = "history" | "commands" | "settings";
+export type PostProcessingState =
+  | "idle"
+  | "correcting"
+  | "succeeded"
+  | "failed"
+  | "timed-out"
+  | "cancelled";
+export const POST_EDIT_MODELS = [
+  "gpt-5.6-luna",
+  "gpt-5.6-terra",
+  "gpt-5.6-sol",
+] as const;
+export type PostEditModel = (typeof POST_EDIT_MODELS)[number];
+export const POST_EDIT_REASONING_EFFORTS = [
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type PostEditReasoningEffort = (typeof POST_EDIT_REASONING_EFFORTS)[number];
 
 export interface HotkeyAction {
   type: "hotkey";
@@ -49,6 +71,9 @@ export interface AppSettings {
   silenceDurationMs: number;
   persistTranscriptHistory: boolean;
   launchAtLogin: boolean;
+  postEditEnabled: boolean;
+  postEditModel: PostEditModel;
+  postEditReasoningEffort: PostEditReasoningEffort;
   onboardingComplete: boolean;
   onboardingStep: number;
   commands: CommandDefinition[];
@@ -149,6 +174,8 @@ export interface VoiceSnapshot {
   helperVersion: string | null;
   fnMonitorAvailable: boolean;
   postProcessing: boolean;
+  postProcessingState: PostProcessingState;
+  postProcessingStartedAt: number | null;
 }
 
 export type RendererEvent =
@@ -167,6 +194,7 @@ export interface StartListeningRequest {
 export interface DictationPrepareRequest extends StartListeningRequest {
   forceRefresh: boolean;
   rollover: boolean;
+  reconnectMode?: "planned" | "recovery";
 }
 
 export interface DictationConnectInfo {
@@ -197,6 +225,9 @@ export interface SettingsPatch {
   targetBundleIds?: string[];
   persistTranscriptHistory?: boolean;
   launchAtLogin?: boolean;
+  postEditEnabled?: boolean;
+  postEditModel?: PostEditModel;
+  postEditReasoningEffort?: PostEditReasoningEffort;
   onboardingComplete?: boolean;
   onboardingStep?: number;
 }
@@ -243,6 +274,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   silenceDurationMs: 500,
   persistTranscriptHistory: false,
   launchAtLogin: false,
+  postEditEnabled: false,
+  postEditModel: "gpt-5.6-luna",
+  postEditReasoningEffort: "medium",
   onboardingComplete: false,
   onboardingStep: 0,
   commands: DEFAULT_COMMANDS,
@@ -268,5 +302,7 @@ export function createInitialSnapshot(settings: AppSettings = DEFAULT_SETTINGS):
     helperVersion: null,
     fnMonitorAvailable: false,
     postProcessing: false,
+    postProcessingState: "idle",
+    postProcessingStartedAt: null,
   };
 }

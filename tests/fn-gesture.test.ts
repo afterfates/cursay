@@ -11,9 +11,9 @@ describe("Fn hybrid gesture", () => {
     const locked = transitionFnGesture(down.state, "up", 1_120);
     expect(locked).toMatchObject({ action: "lock-continuous", state: { mode: "continuous" } });
     const stopDown = transitionFnGesture(locked.state, "down", 2_000);
-    expect(stopDown).toMatchObject({ action: "none", state: { mode: "continuous-pressed" } });
+    expect(stopDown).toMatchObject({ action: "stop", state: { mode: "idle" } });
     const stopped = transitionFnGesture(stopDown.state, "up", 2_080);
-    expect(stopped).toMatchObject({ action: "stop", state: { mode: "idle" } });
+    expect(stopped).toMatchObject({ action: "none", state: { mode: "idle" } });
   });
 
   it("uses release as stop after a hold", () => {
