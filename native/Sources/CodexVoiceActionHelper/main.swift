@@ -3,7 +3,7 @@ import Cocoa
 import Foundation
 import Network
 
-private let helperVersion = "0.6.17"
+private let helperVersion = "0.6.18"
 private let maximumRequestAgeMs: Double = 5_000
 private var functionKeyMonitorAvailable = false
 private let excludedBundleIds = Set([
@@ -205,6 +205,46 @@ private func editableTextValue(_ element: AXUIElement) -> String? {
     return value as? String
 }
 
+private func editableSelectedTextRange(_ element: AXUIElement) -> CFRange? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(
+        element,
+        kAXSelectedTextRangeAttribute as CFString,
+        &value
+    ) == .success, let value,
+          CFGetTypeID(value) == AXValueGetTypeID() else {
+        return nil
+    }
+    let rangeValue = unsafeBitCast(value, to: AXValue.self)
+    guard AXValueGetType(rangeValue) == .cfRange else { return nil }
+    var range = CFRange()
+    return AXValueGetValue(rangeValue, .cfRange, &range) ? range : nil
+}
+
+private func waitForTextMutation(
+    from previousValue: String?,
+    previousRange: CFRange?,
+    element: AXUIElement,
+    attempts: Int = 40
+) -> Bool {
+    guard previousValue != nil || previousRange != nil else { return true }
+    for _ in 0..<attempts {
+        usleep(5_000)
+        if let previousValue,
+           let currentValue = editableTextValue(element),
+           currentValue != previousValue {
+            return true
+        }
+        if let previousRange,
+           let currentRange = editableSelectedTextRange(element),
+           currentRange.location != previousRange.location ||
+            currentRange.length != previousRange.length {
+            return true
+        }
+    }
+    return false
+}
+
 private func waitForTextValueChange(
     from previous: String,
     element: AXUIElement,
@@ -235,10 +275,23 @@ private func focusForBackgroundEditing(_ element: AXUIElement) -> Bool {
     return result
 }
 
+private func elementReportsFocused(_ element: AXUIElement) -> Bool {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(
+        element,
+        kAXFocusedAttribute as CFString,
+        &value
+    ) == .success else {
+        return false
+    }
+    return (value as? Bool) == true
+}
+
 private func replaceSelectedTextUsingAccessibility(
     _ text: String,
     element: AXUIElement,
-    previousValue: String?
+    previousValue: String?,
+    previousRange: CFRange?
 ) -> Bool {
     guard !text.isEmpty,
           attributeIsSettable(element, kAXSelectedTextAttribute as CFString) else {
@@ -250,8 +303,11 @@ private func replaceSelectedTextUsingAccessibility(
         text as CFString
     ) == .success
     guard accepted else { return false }
-    guard let previousValue else { return true }
-    return waitForTextValueChange(from: previousValue, element: element)
+    return waitForTextMutation(
+        from: previousValue,
+        previousRange: previousRange,
+        element: element
+    )
 }
 
 private func replaceAllTextUsingAccessibility(
@@ -533,6 +589,17 @@ private final class CapturedTarget {
         publishBindingIfChanged(.invalid, reason: reason)
     }
 
+    private func deferUntilTargetRecovers() {
+        guard applicationIsValid() else {
+            markInvalid(.processTerminated)
+            return
+        }
+        if pendingElementRefresh != nil {
+            insertionFailedDuringRebind = true
+        }
+        publishBindingIfChanged(.rebinding)
+    }
+
     private func handleWorkspaceActivation(_ notification: Notification) {
         guard let application = application(from: notification), binding != .invalid else {
             return
@@ -547,8 +614,16 @@ private final class CapturedTarget {
                 expectedPid: pid
             ) {
                 adopt(focused)
+                if pendingElementRefresh != nil, refreshMatchesPending(focused) {
+                    finishRebind(with: focused)
+                    return
+                }
+                publishBindingIfChanged(
+                    pendingElementRefresh == nil ? .foreground : .rebinding
+                )
+            } else {
+                deferUntilTargetRecovers()
             }
-            publishBindingIfChanged(.foreground)
         } else if binding == .foreground || binding == .rebinding {
             transitionToBackground()
         }
@@ -605,7 +680,7 @@ private final class CapturedTarget {
             adopt(focused)
         }
         guard isEditableElement(editableElement, expectedPid: pid) else {
-            markInvalid(.inputUnavailable)
+            deferUntilTargetRecovers()
             return
         }
         publishBindingIfChanged(
@@ -703,7 +778,7 @@ private final class CapturedTarget {
                let candidate {
                 self.finishRebind(with: candidate)
             } else if self.pendingElementRefresh != nil {
-                self.markInvalid(.inputUnavailable)
+                self.deferUntilTargetRecovers()
             }
         }
         rebindDeadline?.cancel()
@@ -721,18 +796,14 @@ private final class CapturedTarget {
     }
 
     func didFailInsertion() {
-        if pendingElementRefresh != nil {
-            insertionFailedDuringRebind = true
-            if !isTargetFrontmost() {
-                publishBindingIfChanged(.rebinding)
-            }
-            return
-        }
-        markInvalid(.inputUnavailable)
+        deferUntilTargetRecovers()
     }
 
-    func waitUntilFocused(_ element: AXUIElement, attempts: Int = 20) -> Bool {
+    func waitUntilFocused(_ element: AXUIElement, attempts: Int = 40) -> Bool {
         for attempt in 0..<attempts {
+            if elementReportsFocused(element) {
+                return true
+            }
             if let focused = focusedEditableElement(
                 in: applicationElement,
                 expectedPid: pid
@@ -757,7 +828,7 @@ private final class CapturedTarget {
                 in: applicationElement,
                 expectedPid: pid
             ) else {
-                markInvalid(.inputUnavailable)
+                deferUntilTargetRecovers()
                 return nil
             }
             adopt(focused)
@@ -780,7 +851,7 @@ private final class CapturedTarget {
         // Once the app is backgrounded, never follow its internal focus to a
         // different control. Only the explicit Return rebinding path above may
         // replace the pinned editor.
-        markInvalid(.inputUnavailable)
+        deferUntilTargetRecovers()
         return nil
     }
 
@@ -842,9 +913,12 @@ private final class TargetRegistry {
             return ResolvedTarget(target: nil, element: nil, error: "Captured target is not allowlisted.")
         }
         guard let element = target.resolveElement() else {
-            target.stopObserving()
-            targets.removeValue(forKey: contextId)
-            return ResolvedTarget(target: nil, element: nil, error: "Captured text field is no longer available.")
+            if target.bindingState == .invalid {
+                target.stopObserving()
+                targets.removeValue(forKey: contextId)
+                return ResolvedTarget(target: nil, element: nil, error: "Captured text field is no longer available.")
+            }
+            return ResolvedTarget(target: target, element: nil, error: "Captured text field is temporarily unavailable.")
         }
         return ResolvedTarget(target: target, element: element, error: nil)
     }
@@ -884,19 +958,21 @@ private func insertTextIntoCapturedTarget(
     // from the destructive AXValue replacement that caused the cursor-zero
     // regression. Per-grapheme process events remain a compatibility fallback.
     let previousValue = editableTextValue(element)
+    let previousRange = editableSelectedTextRange(element)
     let focusRequested = focusForBackgroundEditing(element)
     if replaceSelectedTextUsingAccessibility(
         text,
         element: element,
-        previousValue: previousValue
+        previousValue: previousValue,
+        previousRange: previousRange
     ) {
         target.didInsertText(into: element)
         return true
     }
 
-    // A PID event targets that process's internal keyboard focus, not a specific
-    // AX node. Never use the fallback until the pinned editor is confirmed as
-    // focused, or text could leak into a different control in the same app.
+    // Chromium may not expose an inactive editor through the application's
+    // focused-element lookup even after accepting AXFocused. Check the exact
+    // element's own focus attribute as well before using the PID-scoped fallback.
     guard focusRequested, target.waitUntilFocused(element) else {
         target.didFailInsertion()
         return false
@@ -905,11 +981,11 @@ private func insertTextIntoCapturedTarget(
         target.didFailInsertion()
         return false
     }
-    let inserted = previousValue == nil ||
-        waitForTextValueChange(from: previousValue!, element: element)
-    if inserted { target.didInsertText(into: element) }
-    else { target.didFailInsertion() }
-    return inserted
+    // Inactive Chromium renderers can keep AXValue and AXSelectedTextRange stale
+    // even after the PID-scoped event has updated the DOM. Exact focus was
+    // confirmed above, so the successful event post is the delivery boundary.
+    target.didInsertText(into: element)
+    return true
 }
 
 private func handle(_ request: Request) -> Response {
@@ -1087,7 +1163,7 @@ private func handle(_ request: Request) -> Response {
             if destinationPid != nil,
                (!focusForBackgroundEditing(element) || !target.waitUntilFocused(element)) {
                 target.didFailInsertion()
-                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey target is no longer focused.")
+                return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Background hotkey target is temporarily unavailable.")
             }
             target.prepareForHotkey(key, element: element)
             guard postHotkey(

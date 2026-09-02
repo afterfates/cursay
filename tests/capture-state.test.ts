@@ -118,6 +118,45 @@ describe("CaptureStateMachine", () => {
     expect(stale.state.targetBinding).toBe("invalid");
   });
 
+  it("keeps capture active while a pinned field is temporarily rebinding", () => {
+    const machine = new CaptureStateMachine();
+    const context = "123e4567-e89b-42d3-a456-426614174000";
+    machine.handlePushToTalk({
+      state: "down",
+      targetMode: "pinned",
+      targetBundleId: "com.openai.codex",
+      targetContextId: context,
+      targetBinding: "foreground",
+      timestampMs: 1_000,
+    });
+    machine.acceptLifecycle({ sessionId: 1, status: "active" });
+
+    const waiting = machine.acceptTargetBinding({
+      targetContextId: context,
+      binding: "rebinding",
+      reason: null,
+      timestampMs: 1_100,
+    });
+    expect(waiting.state).toMatchObject({
+      phase: "active",
+      targetBinding: "rebinding",
+      targetBindingReason: null,
+      error: null,
+    });
+
+    const recovered = machine.acceptTargetBinding({
+      targetContextId: context,
+      binding: "foreground",
+      reason: null,
+      timestampMs: 1_200,
+    });
+    expect(recovered.state).toMatchObject({
+      phase: "active",
+      targetBinding: "foreground",
+      error: null,
+    });
+  });
+
   it("stops a held Fn session on release even while start is still completing", () => {
     const machine = new CaptureStateMachine();
     machine.handlePushToTalk({

@@ -73,7 +73,7 @@ The helper posts events but never monitors global input, so **Accessibility** is
 
 - Unknown WebSocket events do not execute actions.
 - Invalid or out-of-order transcript revisions do not commit text.
-- Loss or replacement of the captured process/AX element cancels pending text and hotkeys; it never falls back to the currently frontmost app.
+- Temporary loss or replacement of the captured AX element keeps the exact process context in `rebinding` so undelivered text can retry after recovery. Process termination cancels pending text and hotkeys; neither path falls back to the currently frontmost app.
 - Loss of auth pauses remote transcription while keeping no more than the bounded reconnect buffer.
 - App version/protocol mismatch disables the adapter and shows a visible diagnostic.
 - No command is inferred from partial transcript deltas in v1; only final utterances can trigger an action.

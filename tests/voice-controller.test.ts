@@ -77,6 +77,7 @@ class FakeAuthBroker extends EventEmitter {
 
 class FakeActionBridge extends EventEmitter {
   readonly events: string[] = [];
+  readonly insertionAttempts: string[] = [];
   readonly inserted: string[] = [];
   readonly replaced: string[] = [];
   readonly executed: string[] = [];
@@ -86,6 +87,7 @@ class FakeActionBridge extends EventEmitter {
   helperState: "trusted" | "denied" = "trusted";
   fnMonitorAvailable = true;
   readValue = "";
+  insertFailuresRemaining = 0;
 
   async status() {
     return {
@@ -101,6 +103,11 @@ class FakeActionBridge extends EventEmitter {
     targetContextId?: string,
     targetMode: CaptureTargetMode = "configured",
   ): Promise<void> {
+    this.insertionAttempts.push(text);
+    if (this.insertFailuresRemaining > 0) {
+      this.insertFailuresRemaining -= 1;
+      throw new Error("Target is temporarily unavailable.");
+    }
     this.inserted.push(text);
     this.targetContexts.push(targetContextId);
     this.targetModes.push(targetMode);
@@ -534,6 +541,34 @@ describe("VoiceController segment commands", () => {
 });
 
 describe("VoiceController streaming revisions", () => {
+  it("retries the complete undelivered prefix after a transient pinned-target failure", async () => {
+    const { controller, actions } = await createController();
+    actions.insertFailuresRemaining = 1;
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 1,
+      utterance_id: "utterance-background-retry",
+      revision: 1,
+      text: "백그라운드",
+    });
+    expect(actions.inserted).toEqual([]);
+
+    await controller.acceptDictationEvent({
+      type: "transcript.segment",
+      sequence_no: 2,
+      utterance_id: "utterance-background-retry",
+      revision: 2,
+      text: "백그라운드 입력 복구",
+    });
+
+    expect(actions.insertionAttempts).toEqual([
+      "백그라운드",
+      "백그라운드 입력 복구",
+    ]);
+    expect(actions.inserted).toEqual(["백그라운드 입력 복구"]);
+  });
+
   it("accepts reused sequence numbers after a replacement session starts", async () => {
     const { controller, actions } = await createController();
     const session = (id: string) => ({
