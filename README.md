@@ -19,6 +19,7 @@ A macOS voice-input app for Codex-backed live transcription, exact spoken comman
 - Initial connections retain up to 30 seconds of PCM in memory without dropping the beginning of speech; exceeding that limit stops capture with an error. Releasing Fn closes the microphone immediately and lets already captured speech finish connecting and transcribing. A start with no captured audio is cancelled immediately.
 - Separate Swift Accessibility helper for direct Unicode insertion and allowlisted hotkeys. Input Monitoring permission is not used.
 - Local scratch output for checking final transcripts without sending keys to another app.
+- Settings → General → Refine lets you edit the full refinement prompt and choose or enter the model and reasoning effort. Save changes applies them to the next request without restarting; an in-flight request keeps its original options. Choose `default` effort to use the model’s default. Suggestions are not an account availability check. The prompt can be restored to its default, and saved settings survive app restarts.
 - Optional macOS launch-at-login; login startup is hidden and always muted.
 
 Local Whisper is shown as a future provider but is intentionally unavailable until a runtime and model are installed.

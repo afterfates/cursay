@@ -5,6 +5,7 @@ import { VoiceController } from "../electron/services/VoiceController";
 import type { SettingsStore } from "../electron/services/SettingsStore";
 import { POST_EDIT_TIMEOUT_MS, PostEditTimeoutError, type CodexAuthBroker } from "../electron/services/CodexAuthBroker";
 import type { ActionBridge, CapturedField } from "../electron/services/ActionBridge";
+import type { PostEditOptions } from "../shared/post-edit";
 import { DEFAULT_SETTINGS, type DictationPrepareRequest, type SettingsPatch } from "../shared/contracts";
 
 const ipcRenderer = vi.hoisted(() => ({ invoke: vi.fn(), send: vi.fn() }));
@@ -36,7 +37,7 @@ async function setup(targetMode: "live" | "pinned" = "live", postEditEnabled = t
   };
   const auth = Object.assign(new EventEmitter(), {
     getToken: async () => "test-token",
-    postEdit: vi.fn((_text: string, signal: AbortSignal, _model?: string, _effort?: string) => {
+    postEdit: vi.fn((_text: string, _options: PostEditOptions, signal: AbortSignal) => {
       refining.resolve(signal);
       // The controller must also reject a late response from an uncooperative provider.
       return refinement.promise;
@@ -180,7 +181,7 @@ describe("Live input followed by whole-field Refine", () => {
     const stopped = c.startFinishing();
     await c.closeServer();
     const signal = await c.refining.promise;
-    expect(c.auth.postEdit).toHaveBeenCalledExactlyOnceWith("직접 입력한 메모\n", signal, "gpt-5.6-terra", "high");
+    expect(c.auth.postEdit).toHaveBeenCalledExactlyOnceWith("직접 입력한 메모\n", { model: "gpt-5.6-terra", reasoningEffort: "high", prompt: DEFAULT_SETTINGS.postEditPrompt }, signal);
     c.refinement.resolve("직접 입력한 메모\n");
     await stopped;
     expect(c.actions.insertText).not.toHaveBeenCalled();
@@ -188,7 +189,7 @@ describe("Live input followed by whole-field Refine", () => {
   });
 
   it("does not capture, lock, or refine any field when Refine is off", async () => {
-    const c = await setup("live", false);
+    const c = await setup("live", DEFAULT_SETTINGS.postEditEnabled);
     const stopped = c.startFinishing();
     final(c.socket, "끝까지 원문");
     await c.closeServer();
@@ -197,6 +198,24 @@ describe("Live input followed by whole-field Refine", () => {
     expect(c.actions.captureRefinementTarget).not.toHaveBeenCalled();
     expect(c.auth.postEdit).not.toHaveBeenCalled();
     expect(c.actions.beginRefinement).not.toHaveBeenCalled();
+  });
+
+  it("uses settings saved after capture stops and keeps in-flight requests unchanged", async () => {
+    const c = await setup();
+    const stopped = c.startFinishing();
+    const options = { model: "custom-model-v2", reasoningEffort: "future-effort", prompt: "문장을 짧게 정리하세요.\n전체 문장을 반환하세요." };
+    await c.controller.updateSettings({
+      postEditModel: options.model, postEditReasoningEffort: options.reasoningEffort, postEditPrompt: options.prompt,
+    });
+    await c.closeServer();
+    const signal = await c.refining.promise;
+    expect(c.auth.postEdit).toHaveBeenCalledExactlyOnceWith("직접 입력한 메모\n", options, signal);
+    await c.controller.updateSettings({ postEditPrompt: "다음 요청을 위한 프롬프트" });
+    expect(c.auth.postEdit.mock.calls[0]?.[1]).toEqual(options);
+    c.refinement.resolve("정리한 메모");
+    await stopped;
+    expect(c.controller.getSnapshot().settings.postEditPrompt).toBe("다음 요청을 위한 프롬프트");
+    expect(c.fields.get(first.targetContextId)).toBe("정리한 메모");
   });
 
   it.each(["failure", "timeout", "empty"])("preserves all original text and unlocks on %s", async (outcome) => {

@@ -6,7 +6,7 @@
 |---|---|---|
 | Desktop host | `electron/main.ts` | Window, tray, permissions, IPC |
 | Capture coordinator | `electron/services/CaptureCoordinator.ts`, `shared/capture-state.ts` | Authoritative FN/manual capture lifecycle, session and revision ordering |
-| Auth and field refinement | `electron/services/CodexAuthBroker.ts` | Existing Codex login and direct stateless Responses request using the configured model and reasoning effort |
+| Auth and field refinement | `electron/services/CodexAuthBroker.ts` | Existing Codex login and direct stateless Responses request using the configured prompt, model, and reasoning effort |
 | Streaming | `electron/RendererDictationTransport.ts` | Chromium WebSocket session in isolated preload, PCM frames, bounded rollover buffer |
 | Routing | `electron/services/VoiceController.ts` | State machine, live-focus/pinned target mode, live segments, final reconciliation, outputs, action routing |
 | Native control | `native/Sources/CodexVoiceActionHelper/main.swift` | Global Fn event tap, single TCC identity, captured AX target registry, background text/PID hotkeys |
@@ -56,6 +56,8 @@ For text, the helper revalidates the PID/bundle and active binding but never rew
 The API choices follow Apple's [`AXUIElementCreateApplication`](https://developer.apple.com/documentation/applicationservices/1459374-axuielementcreateapplication) and [`CGEvent.postToPid`](https://developer.apple.com/documentation/coregraphics/cgevent/posttopid(_:)) contracts.
 
 ## Whole-field refinement after recording
+
+The default prompt and option validation are defined in `shared/post-edit.ts`. Settings store the complete prompt and accept model IDs and effort names without a compiled allowlist. The `default` effort omits `reasoning` from the request. Settings writes are serialized and become active only after successful persistence. Each refinement reads the latest saved settings when its request starts; authentication retries reuse that request’s options.
 
 Refine is disabled by default. Recording always delivers raw text immediately, including when Refine is enabled. Segments, silence, utterance finals, and spoken commands never call the refinement model. Normal capture stop is the only trigger.
 

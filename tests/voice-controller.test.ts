@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import type { PostEditOptions } from "../shared/post-edit";
 import { describe, expect, it } from "vitest";
 import { VoiceController } from "../electron/services/VoiceController";
 import type { ActionBridge } from "../electron/services/ActionBridge";
@@ -42,14 +43,13 @@ class FakeSettingsStore {
 
 class FakeAuthBroker extends EventEmitter {
   readonly postEdited: string[] = [];
-  readonly contexts: string[] = [];
-  readonly refinementOptions: Array<{ model: string | undefined; effort: string | undefined }> = [];
+  readonly refinementOptions: PostEditOptions[] = [];
   correctedText: string | null = null;
   postEditError: Error | null = null;
   postEditHandler: ((
     text: string,
     signal?: AbortSignal,
-    contextText?: string,
+    options?: PostEditOptions,
   ) => Promise<string>) | null = null;
 
   async getToken(): Promise<string> {
@@ -58,15 +58,12 @@ class FakeAuthBroker extends EventEmitter {
 
   async postEdit(
     text: string,
+    options: PostEditOptions,
     signal?: AbortSignal,
-    contextText = "",
-    model?: string,
-    effort?: string,
   ): Promise<string> {
     this.postEdited.push(text);
-    this.contexts.push(contextText);
-    this.refinementOptions.push({ model, effort });
-    if (this.postEditHandler) return this.postEditHandler(text, signal, contextText);
+    this.refinementOptions.push(options);
+    if (this.postEditHandler) return this.postEditHandler(text, signal, options);
     if (this.postEditError) throw this.postEditError;
     return this.correctedText ?? text;
   }

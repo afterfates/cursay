@@ -603,9 +603,12 @@ export class VoiceController extends EventEmitter {
         corrected = await Promise.race([
           this.authBroker.postEdit(
             original,
+            {
+              model: this.snapshot.settings.postEditModel,
+              reasoningEffort: this.snapshot.settings.postEditReasoningEffort,
+              prompt: this.snapshot.settings.postEditPrompt,
+            },
             signal,
-            this.snapshot.settings.postEditModel,
-            this.snapshot.settings.postEditReasoningEffort,
           ),
           aborted,
         ]);

@@ -1,3 +1,4 @@
+import { DEFAULT_POST_EDIT_OPTIONS } from "./post-edit.js";
 import type {
   SessionStartFrame,
   TranscriptDeliveryMode,
@@ -30,21 +31,7 @@ export type PostProcessingState =
   | "failed"
   | "timed-out"
   | "cancelled";
-export const POST_EDIT_MODELS = [
-  "gpt-5.6-luna",
-  "gpt-5.6-terra",
-  "gpt-5.6-sol",
-] as const;
-export type PostEditModel = (typeof POST_EDIT_MODELS)[number];
-export const POST_EDIT_REASONING_EFFORTS = [
-  "none",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
-export type PostEditReasoningEffort = (typeof POST_EDIT_REASONING_EFFORTS)[number];
+
 
 export interface HotkeyAction {
   type: "hotkey";
@@ -72,8 +59,9 @@ export interface AppSettings {
   persistTranscriptHistory: boolean;
   launchAtLogin: boolean;
   postEditEnabled: boolean;
-  postEditModel: PostEditModel;
-  postEditReasoningEffort: PostEditReasoningEffort;
+  postEditModel: string;
+  postEditReasoningEffort: string;
+  postEditPrompt: string;
   onboardingComplete: boolean;
   onboardingStep: number;
   commands: CommandDefinition[];
@@ -226,8 +214,9 @@ export interface SettingsPatch {
   persistTranscriptHistory?: boolean;
   launchAtLogin?: boolean;
   postEditEnabled?: boolean;
-  postEditModel?: PostEditModel;
-  postEditReasoningEffort?: PostEditReasoningEffort;
+  postEditModel?: string;
+  postEditReasoningEffort?: string;
+  postEditPrompt?: string;
   onboardingComplete?: boolean;
   onboardingStep?: number;
 }
@@ -275,8 +264,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   persistTranscriptHistory: false,
   launchAtLogin: false,
   postEditEnabled: false,
-  postEditModel: "gpt-5.6-luna",
-  postEditReasoningEffort: "medium",
+  postEditModel: DEFAULT_POST_EDIT_OPTIONS.model,
+  postEditReasoningEffort: DEFAULT_POST_EDIT_OPTIONS.reasoningEffort,
+  postEditPrompt: DEFAULT_POST_EDIT_OPTIONS.prompt,
   onboardingComplete: false,
   onboardingStep: 0,
   commands: DEFAULT_COMMANDS,

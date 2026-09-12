@@ -2,12 +2,11 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_SETTINGS,
-  POST_EDIT_MODELS,
-  POST_EDIT_REASONING_EFFORTS,
   type AppSettings,
   type CommandDefinition,
   type SettingsPatch,
 } from "../../shared/contracts.js";
+import { isPostEditModel, isPostEditEffort, isPostEditPrompt, validatePostEditOptions } from "../../shared/post-edit.js";
 
 function cloneDefaults(): AppSettings {
   return structuredClone(DEFAULT_SETTINGS);
@@ -72,11 +71,10 @@ function parseSettings(value: unknown): AppSettings {
     persistTranscriptHistory: input.persistTranscriptHistory === true,
     launchAtLogin: input.launchAtLogin === true,
     postEditEnabled: input.postEditEnabled === true,
-    postEditModel: POST_EDIT_MODELS.find((model) => model === input.postEditModel) ??
-      defaults.postEditModel,
-    postEditReasoningEffort: POST_EDIT_REASONING_EFFORTS.find(
-      (effort) => effort === input.postEditReasoningEffort,
-    ) ?? defaults.postEditReasoningEffort,
+    postEditModel: isPostEditModel(input.postEditModel) ? input.postEditModel.trim() : defaults.postEditModel,
+    postEditReasoningEffort: isPostEditEffort(input.postEditReasoningEffort)
+      ? input.postEditReasoningEffort.trim() : defaults.postEditReasoningEffort,
+    postEditPrompt: isPostEditPrompt(input.postEditPrompt) ? input.postEditPrompt : defaults.postEditPrompt,
     onboardingComplete: input.onboardingComplete === true,
     onboardingStep: Math.max(0, Math.min(4, Math.round(Number(input.onboardingStep) || 0))),
     commands: commands.length > 0 ? commands : defaults.commands,
@@ -85,6 +83,7 @@ function parseSettings(value: unknown): AppSettings {
 
 export class SettingsStore {
   private settings: AppSettings = cloneDefaults();
+  private writes: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly filePath: string) {}
 
@@ -102,26 +101,45 @@ export class SettingsStore {
   }
 
   async patch(patch: SettingsPatch): Promise<AppSettings> {
-    this.settings = parseSettings({ ...this.settings, ...patch });
-    await this.persist();
-    return this.get();
+    return this.enqueue(async () => {
+      const input = { ...this.settings, ...patch };
+      const error = validatePostEditOptions({
+        model: input.postEditModel,
+        reasoningEffort: input.postEditReasoningEffort,
+        prompt: input.postEditPrompt,
+      });
+      if (error) throw new Error(error);
+      const next = parseSettings(input);
+      await this.persist(next);
+      this.settings = next;
+      return this.get();
+    });
   }
 
   async updateCommand(command: CommandDefinition): Promise<AppSettings> {
     const safe = sanitizeCommand(command);
     if (!safe) throw new Error("Invalid command definition.");
-    const commands = this.settings.commands.filter((item) => item.id !== safe.id);
-    commands.push(safe);
-    this.settings = { ...this.settings, commands };
-    await this.persist();
-    return this.get();
+    return this.enqueue(async () => {
+      const commands = this.settings.commands.filter((item) => item.id !== safe.id);
+      commands.push(safe);
+      const next = { ...this.settings, commands };
+      await this.persist(next);
+      this.settings = next;
+      return this.get();
+    });
   }
 
-  private async persist(): Promise<void> {
+  private enqueue<T>(action: () => Promise<T>): Promise<T> {
+    const next = this.writes.then(action);
+    this.writes = next.catch(() => undefined);
+    return next;
+  }
+
+  private async persist(settings: AppSettings): Promise<void> {
     const directory = path.dirname(this.filePath);
     const temporaryPath = `${this.filePath}.tmp`;
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(temporaryPath, `${JSON.stringify(this.settings, null, 2)}\n`, {
+    await writeFile(temporaryPath, `${JSON.stringify(settings, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
