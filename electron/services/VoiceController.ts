@@ -248,6 +248,17 @@ export class VoiceController extends EventEmitter {
       cleanup: null,
     };
     this.finishingField = field;
+    this.snapshot.lastRefinement = {
+      id: field.id,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      stage: "capture",
+      outcome: "running",
+      targetBundleId: null,
+      model: this.snapshot.settings.postEditModel,
+      reasoningEffort: this.snapshot.settings.postEditReasoningEffort,
+      message: null,
+    };
     // Capture before waiting for the final transcript or a model response.
     field.target = this.actionBridge.captureRefinementTarget().then((target) => {
       field.targetContextId = target.targetContextId;
@@ -256,6 +267,7 @@ export class VoiceController extends EventEmitter {
       field.targetError = error instanceof Error ? error.message : "The focused field is unavailable.";
       return null;
     });
+    this.updateRefinementStatus(field, {});
   }
 
   async finishDictation(): Promise<VoiceSnapshot> {
@@ -335,6 +347,7 @@ export class VoiceController extends EventEmitter {
     const field = this.finishingField;
     if (!field || field.controller.signal.aborted) return false;
     field.controller.abort(new PostEditCancelledError(message));
+    this.updateRefinementStatus(field, { outcome: "cancelled", message });
     void this.releaseRefinementField(field);
     this.activePostProcessing = null;
     this.clearPostProcessingResetTimer();
@@ -580,9 +593,13 @@ export class VoiceController extends EventEmitter {
       const target = await field.target;
       field.controller.signal.throwIfAborted();
       if (!target) throw new Error(field.targetError ?? "The focused field is unavailable.");
+      this.updateRefinementStatus(field, { stage: "read", targetBundleId: target.targetBundleId });
       const original = await this.actionBridge.beginRefinement(target);
       field.controller.signal.throwIfAborted();
-      if (!original.trim()) return;
+      if (!original.trim()) {
+        this.updateRefinementStatus(field, { outcome: "empty", message: "The captured field was empty. No model request was sent." });
+        return;
+      }
 
       this.clearPostProcessingResetTimer();
       this.activePostProcessing = field;
@@ -600,6 +617,11 @@ export class VoiceController extends EventEmitter {
       });
       let corrected: string;
       try {
+        this.updateRefinementStatus(field, {
+          stage: "model",
+          model: this.snapshot.settings.postEditModel,
+          reasoningEffort: this.snapshot.settings.postEditReasoningEffort,
+        });
         corrected = await Promise.race([
           this.authBroker.postEdit(
             original,
@@ -617,12 +639,23 @@ export class VoiceController extends EventEmitter {
       }
       signal.throwIfAborted();
       if (!corrected.trim()) throw new Error("Refine returned an empty result. Your text was kept.");
+      if (corrected === original) {
+        this.updateRefinementStatus(field, { outcome: "unchanged", message: "The model returned the original text without changes." });
+        this.finishPostProcessing(field, "succeeded");
+        return;
+      }
+      this.updateRefinementStatus(field, { stage: "apply" });
       await this.actionBridge.applyRefinement(target, original, corrected);
+      this.updateRefinementStatus(field, { outcome: "succeeded", message: "Refined text was applied to the field." });
       this.finishPostProcessing(field, "succeeded");
     } catch (error) {
       const reason = field.controller.signal.aborted ? field.controller.signal.reason : error;
       const result = reason instanceof PostEditTimeoutError ? "timed-out"
         : reason instanceof PostEditCancelledError ? "cancelled" : "failed";
+      this.updateRefinementStatus(field, {
+        outcome: result,
+        message: reason instanceof Error ? reason.message : "Refine failed. Your text was kept.",
+      });
       if (result !== "cancelled") {
         this.snapshot.error = reason instanceof Error ? reason.message : "Refine failed. Your text was kept.";
       }
@@ -647,6 +680,16 @@ export class VoiceController extends EventEmitter {
       await this.actionBridge.releaseTarget(target.targetContextId).catch(() => undefined);
     })();
     return field.cleanup;
+  }
+
+  private updateRefinementStatus(
+    field: FieldRefinement,
+    patch: Partial<NonNullable<VoiceSnapshot["lastRefinement"]>>,
+  ): void {
+    if (this.snapshot.lastRefinement?.id !== field.id) return;
+    this.snapshot.lastRefinement = { ...this.snapshot.lastRefinement, ...patch, updatedAt: Date.now() };
+    this.emit("refinement-status", structuredClone(this.snapshot.lastRefinement));
+    this.publish();
   }
 
   private async deliveryTarget(fallback: string[]): Promise<{

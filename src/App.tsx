@@ -19,6 +19,7 @@ import { useCaptureState } from "./hooks/useCaptureState";
 import { useVoiceSnapshot } from "./hooks/useVoiceSnapshot";
 import { Onboarding } from "./Onboarding";
 import { RefineSettings } from "./RefineSettings";
+import { RefineOutcome } from "./RefineOutcome";
 
 const surface = new URLSearchParams(window.location.search).get("surface") === "popover"
   ? "popover"
@@ -214,7 +215,8 @@ function PopoverApp() {
         )}
       </section>
 
-      {notice && <p className="popover-notice">{notice}</p>}
+      <RefineOutcome status={snapshot.lastRefinement} />
+      {(notice || snapshot.error) && <p className="popover-notice">{notice || snapshot.error}</p>}
 
       <footer className="popover-footer">
         <button onClick={() => void getVoiceApi().showWindow("history")}><LineIcon name="history" />History</button>
@@ -456,6 +458,7 @@ function SettingsView({
                 <Toggle checked={snapshot.settings.postEditEnabled} onClick={() => void run(() => getVoiceApi().updateSettings({ postEditEnabled: !snapshot.settings.postEditEnabled }))} label="Refine when you finish" />
               </div>
               <RefineSettings settings={snapshot.settings} setSnapshot={setSnapshot} />
+              <RefineOutcome status={snapshot.lastRefinement} />
             </section>
             <section className="settings-card compact-rows startup-setting">
               <div><span><strong>Launch at login</strong><small>Starts muted in the menu bar</small></span><Toggle checked={snapshot.settings.launchAtLogin} onClick={() => void run(() => getVoiceApi().updateSettings({ launchAtLogin: !snapshot.settings.launchAtLogin }))} label="Launch at login" /></div>

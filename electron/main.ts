@@ -1,4 +1,5 @@
 import path from "node:path";
+import { writeFile, rename } from "node:fs/promises";
 import {
   app,
   BrowserWindow,
@@ -23,6 +24,7 @@ import type {
   VoiceSnapshot,
   MicrophonePermissionState,
   PushToTalkEvent,
+  RefinementStatus,
   TargetBindingEvent,
 } from "../shared/contracts.js";
 import { ActionBridge } from "./services/ActionBridge.js";
@@ -780,6 +782,15 @@ else {
     const authBroker = new CodexAuthBroker();
     actionBridge = new ActionBridge(getHelperAppPath());
     controller = new VoiceController(settingsStore, authBroker, actionBridge);
+    const diagnosticPath = path.join(app.getPath("userData"), "refinement-status.json");
+    let diagnosticWrite: Promise<void> = Promise.resolve();
+    controller.on("refinement-status", (status: RefinementStatus) => {
+      // Store only the latest operation status, never field text or prompts.
+      diagnosticWrite = diagnosticWrite.then(async () => {
+        await writeFile(`${diagnosticPath}.tmp`, JSON.stringify(status, null, 2), { mode: 0o600 });
+        await rename(`${diagnosticPath}.tmp`, diagnosticPath);
+      }).catch(() => undefined);
+    });
     controller.on("snapshot", broadcast);
     controller.on("push-to-talk", handlePushToTalk);
     controller.on("target-binding", handleTargetBinding);

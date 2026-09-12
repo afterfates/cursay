@@ -1530,3 +1530,20 @@ kbd span {
   color: var(--danger, #b33131);
   font-size: 11px;
 }
+
+.refine-outcome {
+  margin: 12px 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.refine-outcome p {
+  margin: 5px 0;
+}
+
+.refine-outcome small {
+  color: var(--ink-faint);
+}

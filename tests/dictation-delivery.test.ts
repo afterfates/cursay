@@ -279,6 +279,10 @@ describe("Live input followed by whole-field Refine", () => {
     expect(c.fields.get(second.targetContextId)).toBe("다른 필드의 기존 문장\n");
     expect(c.state.locked).toBeNull();
     expect(c.controller.getSnapshot().postProcessingState).toBe("failed");
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({
+      stage: "apply", outcome: "failed", targetBundleId: first.targetBundleId,
+      message: "The field changed while refining. Your changes were kept.",
+    });
   });
 
   it("preserves input when no writable field can be captured", async () => {
@@ -291,6 +295,7 @@ describe("Live input followed by whole-field Refine", () => {
     expect(c.actions.beginRefinement).not.toHaveBeenCalled();
     expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n");
     expect(c.controller.getSnapshot().error).toBe("No editable field");
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "capture", outcome: "failed", message: "No editable field" });
   });
 
   it("releases a late field capture after cancellation without ever locking it", async () => {
@@ -339,6 +344,40 @@ describe("Live input followed by whole-field Refine", () => {
     expect(c.actions.applyRefinement).not.toHaveBeenCalled();
     expect(c.actions.releaseTarget).toHaveBeenCalledExactlyOnceWith(first.targetContextId);
     expect(c.state.locked).toBeNull();
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "read", outcome: "empty" });
+  });
+
+  it("reports unchanged model output without rewriting the field and retains the result after transient UI reset", async () => {
+    const c = await setup();
+    const statuses: unknown[] = [];
+    c.controller.on("refinement-status", (status) => statuses.push(status));
+    vi.useFakeTimers();
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    c.refinement.resolve(c.fields.get(first.targetContextId)!);
+    await stopped;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(c.actions.applyRefinement).not.toHaveBeenCalled();
+    expect(c.controller.getSnapshot()).toMatchObject({
+      postProcessingState: "idle", lastRefinement: { stage: "model", outcome: "unchanged" },
+    });
+    const serialized = JSON.stringify(statuses);
+    expect(serialized).not.toContain("직접 입력한 메모");
+    expect(serialized).not.toContain(DEFAULT_SETTINGS.postEditPrompt);
+    expect(c.state.locked).toBeNull();
+  });
+
+  it("reports field-read failures before any model call", async () => {
+    const c = await setup();
+    c.actions.beginRefinement.mockRejectedValueOnce(new Error("The input field could not be locked."));
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await stopped;
+    expect(c.auth.postEdit).not.toHaveBeenCalled();
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({
+      stage: "read", outcome: "failed", message: "The input field could not be locked.",
+    });
   });
 
   it("ignores cancellation events for a different field", async () => {

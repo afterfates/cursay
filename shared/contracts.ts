@@ -32,6 +32,17 @@ export type PostProcessingState =
   | "timed-out"
   | "cancelled";
 
+export interface RefinementStatus {
+  id: string;
+  startedAt: number;
+  updatedAt: number;
+  stage: "capture" | "read" | "model" | "apply";
+  outcome: "running" | "succeeded" | "unchanged" | "empty" | "failed" | "timed-out" | "cancelled";
+  targetBundleId: string | null;
+  model: string;
+  reasoningEffort: string;
+  message: string | null;
+}
 
 export interface HotkeyAction {
   type: "hotkey";
@@ -164,6 +175,7 @@ export interface VoiceSnapshot {
   postProcessing: boolean;
   postProcessingState: PostProcessingState;
   postProcessingStartedAt: number | null;
+  lastRefinement: RefinementStatus | null;
 }
 
 export type RendererEvent =
@@ -294,5 +306,6 @@ export function createInitialSnapshot(settings: AppSettings = DEFAULT_SETTINGS):
     postProcessing: false,
     postProcessingState: "idle",
     postProcessingStartedAt: null,
+    lastRefinement: null,
   };
 }
