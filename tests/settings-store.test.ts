@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SettingsStore } from "../electron/services/SettingsStore";
 import { DEFAULT_SETTINGS } from "../shared/contracts";
+import { DEFAULT_POST_EDIT_PROMPT, LEGACY_POST_EDIT_PROMPT } from "../shared/post-edit";
 
 describe("refinement settings persistence", () => {
   let directory: string;
@@ -38,6 +39,13 @@ describe("refinement settings persistence", () => {
     await store.patch(patch);
     const restarted = new SettingsStore(file);
     expect(await restarted.load()).toMatchObject({ ...patch, postEditEnabled: false });
+  });
+
+  it("migrates the old whole-field default while preserving custom prompts", async () => {
+    await writeFile(file, JSON.stringify({ postEditPrompt: LEGACY_POST_EDIT_PROMPT, postEditModel: "gpt-5.6-sol", postEditReasoningEffort: "low", onboardingComplete: true }));
+    expect(await store.load()).toMatchObject({ postEditPrompt: DEFAULT_POST_EDIT_PROMPT, postEditModel: "gpt-5.6-sol", postEditReasoningEffort: "low", onboardingComplete: true });
+    await store.patch({ postEditPrompt: "My own dictation cleanup instructions." });
+    expect(await store.load()).toMatchObject({ postEditPrompt: "My own dictation cleanup instructions." });
   });
 
   it.each([

@@ -6,7 +6,7 @@ import {
   type CommandDefinition,
   type SettingsPatch,
 } from "../../shared/contracts.js";
-import { isPostEditModel, isPostEditEffort, isPostEditPrompt, validatePostEditOptions } from "../../shared/post-edit.js";
+import { isPostEditModel, isPostEditEffort, isPostEditPrompt, validatePostEditOptions, LEGACY_POST_EDIT_PROMPT } from "../../shared/post-edit.js";
 
 function cloneDefaults(): AppSettings {
   return structuredClone(DEFAULT_SETTINGS);
@@ -74,7 +74,8 @@ function parseSettings(value: unknown): AppSettings {
     postEditModel: isPostEditModel(input.postEditModel) ? input.postEditModel.trim() : defaults.postEditModel,
     postEditReasoningEffort: isPostEditEffort(input.postEditReasoningEffort)
       ? input.postEditReasoningEffort.trim() : defaults.postEditReasoningEffort,
-    postEditPrompt: isPostEditPrompt(input.postEditPrompt) ? input.postEditPrompt : defaults.postEditPrompt,
+    postEditPrompt: isPostEditPrompt(input.postEditPrompt) && input.postEditPrompt !== LEGACY_POST_EDIT_PROMPT
+      ? input.postEditPrompt : defaults.postEditPrompt,
     onboardingComplete: input.onboardingComplete === true,
     onboardingStep: Math.max(0, Math.min(4, Math.round(Number(input.onboardingStep) || 0))),
     commands: commands.length > 0 ? commands : defaults.commands,

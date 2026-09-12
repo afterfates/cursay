@@ -138,7 +138,9 @@ function PopoverApp() {
   const stateCopy = capture.phase === "error"
     ? { label: "Needs attention", headline: "Something interrupted Cursay." }
     : snapshot.postProcessing
-      ? { label: "Refining", headline: "Polishing your words." }
+      ? { label: "Refining", headline: "Refining before insertion." }
+      : capture.phase === "active" && capture.mode === "fn-hold" && capture.targetMode === "live"
+        ? { label: "Recording", headline: "Release Fn to refine and insert." }
       : capture.phase === "starting"
         ? { label: "Starting", headline: "Getting ready to listen." }
         : capture.phase === "stopping"
@@ -181,23 +183,25 @@ function PopoverApp() {
         <div className="compact-status"><StatusDot good={!capture.error} active={running} /><span>{stateCopy.label}</span></div>
       </header>
 
+      <div className="popover-content">
       <section className="popover-state" aria-live="polite">
         <h1>{stateCopy.headline}</h1>
-        {running && <button className="stop-capture" onClick={() => void stopCapture()}>Stop</button>}
+        {running && <button className="stop-capture" onClick={() => void stopCapture()}>{snapshot.postProcessing ? "Cancel refinement" : "Stop"}</button>}
       </section>
 
       <section className="mode-list" aria-label="Voice input shortcuts">
+        <ModeRow mode="follow" title="Refine" detail="Insert when you release" shortcut="Hold Fn" active={running && capture.mode === "fn-hold" && capture.targetMode === "live"} />
         <ModeRow
           mode="follow"
           title="Follow"
-          detail="Current cursor"
-          shortcut="Fn"
-          active={running && capture.targetMode === "live"}
+          detail="Live input at the cursor"
+          shortcut="Tap Fn"
+          active={running && capture.mode === "fn-continuous" && capture.targetMode === "live"}
         />
         <ModeRow
           mode="pin"
           title="Pin"
-          detail="Pinned field"
+          detail="Live input in one field"
           shortcut={<>Control <span>+</span> Fn</>}
           active={running && capture.targetMode === "pinned"}
         />
@@ -217,6 +221,7 @@ function PopoverApp() {
 
       <RefineOutcome status={snapshot.lastRefinement} />
       {(notice || snapshot.error) && <p className="popover-notice">{notice || snapshot.error}</p>}
+      </div>
 
       <footer className="popover-footer">
         <button onClick={() => void getVoiceApi().showWindow("history")}><LineIcon name="history" />History</button>
@@ -421,13 +426,14 @@ function SettingsView({
             <span className="page-kicker">VOICE INPUT</span>
             <h1>Shortcuts</h1>
             <section className="settings-card shortcut-card">
-              <ModeRow mode="follow" title="Follow" detail="Type at the current cursor" shortcut="Fn" />
-              <ModeRow mode="pin" title="Pin" detail="Keep one field for the session" shortcut={<>Control <span>+</span> Fn</>} />
+              <ModeRow mode="follow" title="Refine" detail="Record while held, then refine and insert once" shortcut="Hold Fn" />
+              <ModeRow mode="follow" title="Follow" detail="Live transcription, no refinement" shortcut="Tap Fn" />
+              <ModeRow mode="pin" title="Pin" detail="Pinned live transcription, no refinement" shortcut={<>Control <span>+</span> Fn</>} />
             </section>
             <h2>Behavior</h2>
             <section className="settings-card compact-rows">
-              <div><span>Tap</span><strong>Start or stop</strong></div>
-              <div><span>Hold</span><strong>Push to talk</strong></div>
+              <div><span>Tap Fn</span><strong>Start or stop live input</strong></div>
+              <div><span>Hold Fn</span><strong>Refine and insert on release</strong></div>
             </section>
             <section className="settings-card permission-summary">
               <PermissionRow label="Microphone" value={snapshot.microphonePermission === "granted" ? "Allowed" : snapshot.microphonePermission} good={snapshot.microphonePermission === "granted"} />
@@ -454,8 +460,8 @@ function SettingsView({
             <h2>Refine</h2>
             <section className="settings-card refine-setting">
               <div className="refine-toggle-row">
-                <span><strong>Refine when you finish</strong><small>Off by default. Polish the entire focused field when recording ends.</small></span>
-                <Toggle checked={snapshot.settings.postEditEnabled} onClick={() => void run(() => getVoiceApi().updateSettings({ postEditEnabled: !snapshot.settings.postEditEnabled }))} label="Refine when you finish" />
+                <span><strong>Hold Fn to refine</strong><small>Recording stays out of the field until you release Fn. Continuous and pinned input remain live.</small></span>
+                <Keycap>Hold Fn</Keycap>
               </div>
               <RefineSettings settings={snapshot.settings} setSnapshot={setSnapshot} />
               <RefineOutcome status={snapshot.lastRefinement} />

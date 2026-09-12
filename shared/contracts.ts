@@ -69,6 +69,7 @@ export interface AppSettings {
   silenceDurationMs: number;
   persistTranscriptHistory: boolean;
   launchAtLogin: boolean;
+  // Retained for existing settings files; capture mode now determines refinement.
   postEditEnabled: boolean;
   postEditModel: string;
   postEditReasoningEffort: string;

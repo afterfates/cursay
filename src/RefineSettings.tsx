@@ -68,7 +68,7 @@ export function RefineSettings({ settings, setSnapshot }: {
       </div>
       <div className="refine-prompt">
         <label htmlFor="refine-prompt">Refinement prompt</label>
-        <p className="refine-help">Describe how to revise the entire field, including typed and dictated text. Ask for the complete revised text.</p>
+        <p className="refine-help">Describe how to clean up this recording. Existing text in the input field is never sent for refinement.</p>
         <textarea id="refine-prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} disabled={saving} maxLength={POST_EDIT_PROMPT_MAX_LENGTH} rows={12} spellCheck={false} />
         <div className="refine-editor-actions">
           <button type="button" className="text-action" disabled={saving || prompt === DEFAULT_POST_EDIT_PROMPT} onClick={() => setPrompt(DEFAULT_POST_EDIT_PROMPT)}>Restore default prompt</button>

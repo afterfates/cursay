@@ -1,12 +1,13 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeWebSocket, sockets } from "./support/fake-websocket";
+import { CaptureCoordinator } from "../electron/services/CaptureCoordinator";
 import { VoiceController } from "../electron/services/VoiceController";
 import type { SettingsStore } from "../electron/services/SettingsStore";
 import { POST_EDIT_TIMEOUT_MS, PostEditTimeoutError, type CodexAuthBroker } from "../electron/services/CodexAuthBroker";
 import type { ActionBridge, CapturedField } from "../electron/services/ActionBridge";
 import type { PostEditOptions } from "../shared/post-edit";
-import { DEFAULT_SETTINGS, type DictationPrepareRequest, type SettingsPatch } from "../shared/contracts";
+import { DEFAULT_SETTINGS, type CaptureMode, type DictationPrepareRequest, type SettingsPatch } from "../shared/contracts";
 
 const ipcRenderer = vi.hoisted(() => ({ invoke: vi.fn(), send: vi.fn() }));
 vi.mock("electron", () => ({ ipcRenderer }));
@@ -27,10 +28,10 @@ const first: CapturedField = { targetBundleId: "com.apple.TextEdit", targetConte
 const second: CapturedField = { targetBundleId: "com.openai.codex", targetContextId: "123e4567-e89b-42d3-a456-426614174001" };
 const cleanup: Array<() => Promise<void>> = [];
 
-async function setup(targetMode: "live" | "pinned" = "live", postEditEnabled = true) {
+async function setup(targetMode: "live" | "pinned" | "configured" = "live", mode: CaptureMode = "fn-hold", postEditEnabled = false) {
   const refinement = deferred<string>();
   const refining = deferred<AbortSignal>();
-  let settingsValue = { ...structuredClone(DEFAULT_SETTINGS), postEditEnabled, commands: [] };
+  let settingsValue = { ...structuredClone(DEFAULT_SETTINGS), postEditEnabled };
   const settings = {
     get: () => structuredClone(settingsValue),
     patch: async (patch: SettingsPatch) => (settingsValue = { ...settingsValue, ...patch } as typeof settingsValue),
@@ -79,6 +80,20 @@ async function setup(targetMode: "live" | "pinned" = "live", postEditEnabled = t
   ipcRenderer.send.mockImplementation((channel: string, event: unknown) => {
     if (channel === "voice:dictation-event") void controller.acceptDictationEvent(event);
   });
+  const coordinator = new CaptureCoordinator();
+  coordinator.on("state", (state) => {
+    controller.setCaptureState(state);
+    if (state.phase === "stopping" && !state.error) controller.prepareToFinish();
+  });
+  const event = { targetMode: targetMode === "pinned" ? "pinned" as const : "live" as const,
+    targetBundleId: targetMode === "pinned" ? first.targetBundleId : null,
+    targetContextId: targetMode === "pinned" ? first.targetContextId : null };
+  if (mode === "manual") coordinator.request("start");
+  else {
+    coordinator.handlePushToTalk({ ...event, state: "down", timestampMs: 1_000 });
+    if (mode === "fn-continuous") coordinator.handlePushToTalk({ ...event, state: "up", timestampMs: 1_100 });
+  }
+  const tap = () => coordinator.handlePushToTalk({ ...event, state: "up", timestampMs: 1_100 });
   const transport = new RendererDictationTransport();
   cleanup.push(async () => { transport.dispose(); await controller.dispose(); });
   const starting = transport.start({ sampleRate: 48_000, targetMode,
@@ -90,7 +105,7 @@ async function setup(targetMode: "live" | "pinned" = "live", postEditEnabled = t
   socket.message({ type: "session.started", session: { session_id: "delivery-test", status: "active", config: { provider_mode: "streaming_sse", transcript_delivery_mode: "segment" } } });
   await starting;
   const startFinishing = () => {
-    controller.prepareToFinish();
+    coordinator.request("stop");
     return transport.stop();
   };
   const closeServer = async () => {
@@ -98,7 +113,7 @@ async function setup(targetMode: "live" | "pinned" = "live", postEditEnabled = t
     socket.message({ type: "session.updated", session: { status: "closed" } });
     await flushPromises();
   };
-  return { transport, controller, socket, actions, auth, refinement, refining, state, fields, startFinishing, closeServer };
+  return { transport, controller, coordinator, tap, socket, actions, auth, refinement, refining, state, fields, startFinishing, closeServer };
 }
 
 function segment(socket: FakeWebSocket, text: string, sequence = 1, utterance = "utterance") {
@@ -108,7 +123,7 @@ function final(socket: FakeWebSocket, text: string, sequence = 3, utterance = "u
   socket.message({ type: "transcript.final", sequence_no: sequence, utterance_id: utterance, revision: sequence, text });
 }
 
-describe("Live input followed by whole-field Refine", () => {
+describe("Fn hold refinement and live input modes", () => {
   beforeEach(() => {
     sockets.length = 0;
     ipcRenderer.invoke.mockReset();
@@ -121,274 +136,228 @@ describe("Live input followed by whole-field Refine", () => {
     vi.unstubAllGlobals();
   });
 
-  it.each([["live", true], ["live", false], ["pinned", true], ["pinned", false]] as const)(
-    "streams raw segments and successive utterances without any model call with %s and Refine=%s", async (mode, refine) => {
-      const { socket, actions, auth, state } = await setup(mode, refine);
-      socket.message({ type: "speech.started", utterance_id: "utterance" });
-      segment(socket, "말하는 동안");
-      await flushPromises();
-      expect(actions.insertText.mock.calls.map(([text]) => text)).toEqual(["말하는 동안"]);
-      segment(socket, "말하는 동안 계속 입력", 2);
-      await flushPromises();
-      expect(actions.insertText.mock.calls.map(([text]) => text)).toEqual(["말하는 동안", " 계속 입력"]);
-      final(socket, "말하는 동안 계속 입력");
-      segment(socket, "다음 문장", 4, "next");
-      final(socket, "다음 문장", 5, "next");
-      await flushPromises();
-      expect(actions.insertText.mock.calls.map(([text]) => text)).toEqual(["말하는 동안", " 계속 입력", " ", "다음 문장", " "]);
-      expect(auth.postEdit).not.toHaveBeenCalled();
-      expect(actions.captureRefinementTarget).not.toHaveBeenCalled();
-      expect(actions.beginRefinement).not.toHaveBeenCalled();
-      expect(state.locked).toBeNull();
-      expect(socket.readyState).toBe(FakeWebSocket.OPEN);
-    },
-  );
-
-  it("captures the field at Fn stop, drains raw final text, then refines its entire contents once", async () => {
-    const c = await setup();
-    segment(c.socket, "원본 입력");
-    await flushPromises();
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-    c.state.focused = second;
-    c.fields.set(second.targetContextId, "직접 쓴 문단\n이전에 붙여 넣은 문장\n");
-    const stopped = c.startFinishing();
-    c.controller.prepareToFinish();
-    c.state.focused = first;
-    final(c.socket, "원본 입력 마지막 말");
-    await flushPromises();
-    expect(c.fields.get(second.targetContextId)).toBe("직접 쓴 문단\n이전에 붙여 넣은 문장\n 마지막 말 ");
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-    await c.closeServer();
-    await c.refining.promise;
-    expect(c.state.locked).toBe(second.targetContextId);
-    expect(c.actions.captureRefinementTarget).toHaveBeenCalledTimes(1);
-    expect(c.auth.postEdit.mock.calls[0]?.[0]).toBe(c.fields.get(second.targetContextId));
-    expect(c.controller.getSnapshot().postProcessingState).toBe("correcting");
-    c.refinement.resolve("직접 쓴 문단\n이전에 붙여 넣은 문장\n마지막 말.");
-    await stopped;
-    expect(c.fields.get(second.targetContextId)).toBe("직접 쓴 문단\n이전에 붙여 넣은 문장\n마지막 말.");
-    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n원본 입력");
-    expect(c.auth.postEdit).toHaveBeenCalledTimes(1);
-    expect(c.actions.applyRefinement).toHaveBeenCalledTimes(1);
-    expect(c.state.locked).toBeNull();
-    expect(c.actions.releaseTarget).toHaveBeenCalledExactlyOnceWith(second.targetContextId);
-    expect(c.controller.getSnapshot()).toMatchObject({ phase: "disabled", postProcessing: false, postProcessingState: "succeeded" });
-  });
-
-  it("refines manually typed text even when no speech was delivered, using the selected model", async () => {
-    const c = await setup();
-    await c.controller.updateSettings({ postEditModel: "gpt-5.6-terra", postEditReasoningEffort: "high" });
-    const stopped = c.startFinishing();
-    await c.closeServer();
-    const signal = await c.refining.promise;
-    expect(c.auth.postEdit).toHaveBeenCalledExactlyOnceWith("직접 입력한 메모\n", { model: "gpt-5.6-terra", reasoningEffort: "high", prompt: DEFAULT_SETTINGS.postEditPrompt }, signal);
-    c.refinement.resolve("직접 입력한 메모\n");
-    await stopped;
-    expect(c.actions.insertText).not.toHaveBeenCalled();
-    expect(c.state.locked).toBeNull();
-  });
-
-  it("does not capture, lock, or refine any field when Refine is off", async () => {
-    const c = await setup("live", DEFAULT_SETTINGS.postEditEnabled);
-    const stopped = c.startFinishing();
-    final(c.socket, "끝까지 원문");
-    await c.closeServer();
-    await stopped;
-    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n끝까지 원문 ");
-    expect(c.actions.captureRefinementTarget).not.toHaveBeenCalled();
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
-  });
-
-  it("uses settings saved after capture stops and keeps in-flight requests unchanged", async () => {
-    const c = await setup();
-    const stopped = c.startFinishing();
-    const options = { model: "custom-model-v2", reasoningEffort: "future-effort", prompt: "문장을 짧게 정리하세요.\n전체 문장을 반환하세요." };
-    await c.controller.updateSettings({
-      postEditModel: options.model, postEditReasoningEffort: options.reasoningEffort, postEditPrompt: options.prompt,
-    });
-    await c.closeServer();
-    const signal = await c.refining.promise;
-    expect(c.auth.postEdit).toHaveBeenCalledExactlyOnceWith("직접 입력한 메모\n", options, signal);
-    await c.controller.updateSettings({ postEditPrompt: "다음 요청을 위한 프롬프트" });
-    expect(c.auth.postEdit.mock.calls[0]?.[1]).toEqual(options);
-    c.refinement.resolve("정리한 메모");
-    await stopped;
-    expect(c.controller.getSnapshot().settings.postEditPrompt).toBe("다음 요청을 위한 프롬프트");
-    expect(c.fields.get(first.targetContextId)).toBe("정리한 메모");
-  });
-
-  it.each(["failure", "timeout", "empty"])("preserves all original text and unlocks on %s", async (outcome) => {
+  it("buffers held speech, refines only this recording, and inserts once at the release-time target", async () => {
     const c = await setup();
     segment(c.socket, "안녕하새요");
+    final(c.socket, "안녕하세요");
+    segment(c.socket, "다음 문장", 4, "next");
     await flushPromises();
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    expect(c.auth.postEdit).not.toHaveBeenCalled();
+    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
+    c.state.focused = second;
     const stopped = c.startFinishing();
-    final(c.socket, "안녕하새요 여러분");
+    c.state.focused = first;
+    final(c.socket, "다음 문장 마지막 말", 5, "next");
     await c.closeServer();
     await c.refining.promise;
-    if (outcome === "empty") c.refinement.resolve("   ");
-    else c.refinement.reject(outcome === "timeout" ? new PostEditTimeoutError() : new Error("Provider failed"));
+    expect(c.auth.postEdit).toHaveBeenCalledTimes(1);
+    expect(c.auth.postEdit.mock.calls[0]?.[0]).toBe("안녕하세요 다음 문장 마지막 말");
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    c.refinement.resolve("안녕하세요. 다음 문장 마지막 말.");
     await stopped;
-    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n안녕하새요 여러분 ");
+    expect(c.actions.insertText).toHaveBeenCalledExactlyOnceWith("안녕하세요. 다음 문장 마지막 말.", [second.targetBundleId], second.targetContextId, "pinned");
+    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n");
+    expect(c.fields.get(second.targetContextId)).toBe("다른 필드의 기존 문장\n안녕하세요. 다음 문장 마지막 말.");
+    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
     expect(c.actions.applyRefinement).not.toHaveBeenCalled();
-    expect(c.state.locked).toBeNull();
-    expect(c.controller.getSnapshot().postProcessingState).toBe(outcome === "timeout" ? "timed-out" : "failed");
+    expect(c.actions.releaseTarget).toHaveBeenCalledExactlyOnceWith(second.targetContextId);
   });
 
-  it.each(["escape", "button", "disabled", "disconnect"])("unlocks on %s and ignores a late model response", async (source) => {
+  it.each([
+    ["live", "fn-continuous"], ["pinned", "fn-continuous"],
+    ["pinned", "fn-hold"], ["configured", "manual"],
+  ] as const)("streams %s/%s without refinement even with the legacy toggle on", async (target, mode) => {
+    const c = await setup(target, mode, true);
+    segment(c.socket, "말하는 동안");
+    await flushPromises();
+    expect(c.actions.insertText.mock.calls[0]?.[0]).toBe("말하는 동안");
+    segment(c.socket, "말하는 동안 계속 입력", 2);
+    final(c.socket, "말하는 동안 계속 입력");
+    await flushPromises();
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await stopped;
+    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n말하는 동안 계속 입력 ");
+    expect(c.auth.postEdit).not.toHaveBeenCalled();
+    expect(c.actions.captureRefinementTarget).not.toHaveBeenCalled();
+    expect(c.actions.applyRefinement).not.toHaveBeenCalled();
+  });
+
+  it("flushes provisional speech exactly once when a short Fn tap becomes continuous", async () => {
     const c = await setup();
+    segment(c.socket, "첫 문장");
+    await flushPromises();
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    c.tap();
+    segment(c.socket, "첫 문장 추가", 2);
+    final(c.socket, "첫 문장 추가");
+    await flushPromises();
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await stopped;
+    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n첫 문장 추가 ");
+    expect(c.auth.postEdit).not.toHaveBeenCalled();
+  });
+
+  it("orders a transcript queued immediately before tap classification without duplicate delivery", async () => {
+    const c = await setup();
+    segment(c.socket, "앞 문장");
+    await flushPromises();
+    segment(c.socket, "앞 문장 뒷 문장", 2);
+    c.tap();
+    await flushPromises();
+    final(c.socket, "앞 문장 뒷 문장");
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await stopped;
+    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n앞 문장 뒷 문장 ");
+    expect(c.auth.postEdit).not.toHaveBeenCalled();
+  });
+
+  it("inserts unchanged model output because held transcription was never typed", async () => {
+    const c = await setup();
+    final(c.socket, "수정할 필요 없는 문장.");
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    c.refinement.resolve("수정할 필요 없는 문장.");
+    await stopped;
+    expect(c.actions.insertText).toHaveBeenCalledTimes(1);
+    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n수정할 필요 없는 문장.");
+    expect(c.controller.getSnapshot().lastRefinement?.outcome).toBe("succeeded");
+  });
+
+  it("does not refine existing text when the held recording contains no speech", async () => {
+    const c = await setup();
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await stopped;
+    expect(c.auth.postEdit).not.toHaveBeenCalled();
+    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    expect(c.controller.getSnapshot().lastRefinement?.outcome).toBe("empty");
+  });
+
+  it("uses revised final text and suppresses duplicate finals", async () => {
+    const c = await setup();
+    segment(c.socket, "틀린 문장");
+    final(c.socket, "바뀐 최종 문장");
+    final(c.socket, "바뀐 최종 문장");
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    expect(c.auth.postEdit.mock.calls[0]?.[0]).toBe("바뀐 최종 문장");
+    c.refinement.resolve("바뀐 최종 문장.");
+    await stopped;
+    expect(c.actions.insertText).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains speech across transport session boundaries with reused utterance IDs", async () => {
+    const c = await setup();
+    final(c.socket, "첫 연결에서 말한 내용");
+    await flushPromises();
+    await c.controller.acceptDictationEvent({ type: "session.started", session: { session_id: "second", status: "active", config: { transcript_delivery_mode: "segment", provider_mode: "streaming_sse" } } });
+    final(c.socket, "두 번째 연결의 내용");
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    expect(c.auth.postEdit.mock.calls[0]?.[0]).toBe("첫 연결에서 말한 내용 두 번째 연결의 내용");
+    c.refinement.resolve("첫 연결에서 말한 내용. 두 번째 연결의 내용.");
+    await stopped;
+  });
+
+  it("passes spoken command phrases to the model as text without executing them", async () => {
+    const c = await setup();
+    final(c.socket, "오케이 오픈AI 전송");
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    expect(c.auth.postEdit.mock.calls[0]?.[0]).toBe("오케이 오픈AI 전송");
+    expect(c.controller.getSnapshot().commandLog).toEqual([]);
+    c.refinement.resolve("오케이 오픈AI 전송");
+    await stopped;
+  });
+
+  it("uses options saved during recording and does not alter requests already running", async () => {
+    const c = await setup();
+    segment(c.socket, "새로 말한 문장");
+    await c.controller.updateSettings({ postEditPrompt: "군더더기를 제거하세요.", postEditModel: "custom-model", postEditReasoningEffort: "default" });
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    await c.controller.updateSettings({ postEditPrompt: "다음 요청의 프롬프트" });
+    expect(c.auth.postEdit.mock.calls[0]?.[1]).toEqual({ model: "custom-model", reasoningEffort: "default", prompt: "군더더기를 제거하세요." });
+    c.refinement.resolve("새로 말한 문장.");
+    await stopped;
+  });
+
+  it.each(["error", "timeout", "empty"])("keeps the input field unchanged and transcript available on %s", async (outcome) => {
+    const c = await setup();
+    final(c.socket, "다시 사용할 원문");
+    const stopped = c.startFinishing();
+    await c.closeServer();
+    await c.refining.promise;
+    if (outcome === "empty") c.refinement.resolve("");
+    else c.refinement.reject(outcome === "timeout" ? new PostEditTimeoutError() : new Error("Provider failed"));
+    await stopped;
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n");
+    expect(c.controller.getSnapshot().transcripts.some((entry) => entry.text === "다시 사용할 원문")).toBe(true);
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "model", outcome: outcome === "timeout" ? "timed-out" : "failed" });
+  });
+
+  it("cancels with no late insertion even when the model ignores cancellation", async () => {
+    const c = await setup();
+    final(c.socket, "말한 내용");
     const stopped = c.startFinishing();
     await c.closeServer();
     const signal = await c.refining.promise;
-    if (source === "escape") c.controller.cancelPendingAction();
-    else if (source === "button") c.actions.emit("refinement-cancelled", first.targetContextId);
-    else if (source === "disconnect") c.actions.emit("disconnected");
-    else await c.controller.updateSettings({ postEditEnabled: false });
+    c.controller.cancelPendingAction();
     await stopped;
-    expect(signal.aborted).toBe(true);
-    expect(c.state.locked).toBeNull();
     c.refinement.resolve("늦은 결과");
     await flushPromises();
-    expect(c.actions.applyRefinement).not.toHaveBeenCalled();
-    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n");
+    expect(signal.aborted).toBe(true);
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    expect(c.actions.releaseTarget).toHaveBeenCalledExactlyOnceWith(first.targetContextId);
   });
 
-  it("releases the field on its deadline even if the provider never settles", async () => {
+  it("enforces the deadline even if the provider never settles", async () => {
     const c = await setup();
     vi.useFakeTimers();
+    final(c.socket, "말한 내용");
     const stopped = c.startFinishing();
     await c.closeServer();
     const signal = await c.refining.promise;
     await vi.advanceTimersByTimeAsync(POST_EDIT_TIMEOUT_MS);
     await stopped;
     expect(signal.aborted).toBe(true);
-    expect(c.state.locked).toBeNull();
-    expect(c.controller.getSnapshot().postProcessingState).toBe("timed-out");
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    expect(c.controller.getSnapshot().lastRefinement?.outcome).toBe("timed-out");
   });
 
-  it("does not overwrite external edits or retarget to another input", async () => {
-    const c = await setup();
-    const stopped = c.startFinishing();
-    await c.closeServer();
-    await c.refining.promise;
-    c.state.focused = second;
-    c.fields.set(first.targetContextId, "보정 도중 외부에서 수정한 내용");
-    c.refinement.resolve("보정한 메모");
-    await stopped;
-    expect(c.fields.get(first.targetContextId)).toBe("보정 도중 외부에서 수정한 내용");
-    expect(c.fields.get(second.targetContextId)).toBe("다른 필드의 기존 문장\n");
-    expect(c.state.locked).toBeNull();
-    expect(c.controller.getSnapshot().postProcessingState).toBe("failed");
-    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({
-      stage: "apply", outcome: "failed", targetBundleId: first.targetBundleId,
-      message: "The field changed while refining. Your changes were kept.",
-    });
-  });
-
-  it("preserves input when no writable field can be captured", async () => {
+  it("fails without calling the model when the release-time field cannot be captured", async () => {
     const c = await setup();
     c.actions.captureRefinementTarget.mockRejectedValueOnce(new Error("No editable field"));
+    final(c.socket, "말한 내용");
     const stopped = c.startFinishing();
     await c.closeServer();
     await stopped;
     expect(c.auth.postEdit).not.toHaveBeenCalled();
-    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
-    expect(c.fields.get(first.targetContextId)).toBe("직접 입력한 메모\n");
-    expect(c.controller.getSnapshot().error).toBe("No editable field");
-    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "capture", outcome: "failed", message: "No editable field" });
+    expect(c.actions.insertText).not.toHaveBeenCalled();
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "capture", outcome: "failed" });
   });
 
-  it("releases a late field capture after cancellation without ever locking it", async () => {
+  it("never falls back to the current app when the captured target rejects insertion", async () => {
     const c = await setup();
-    const capture = deferred<CapturedField>();
-    c.actions.captureRefinementTarget.mockReturnValueOnce(capture.promise);
-    const stopped = c.startFinishing();
-    c.controller.cancelPendingAction();
-    capture.resolve(first);
-    await c.closeServer();
-    await stopped;
-    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
-    expect(c.actions.releaseTarget).toHaveBeenCalledExactlyOnceWith(first.targetContextId);
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-  });
-
-  it("waits for the native final insertion acknowledgement before locking or reading the field", async () => {
-    const c = await setup();
-    const delivered = deferred<void>();
-    c.actions.insertText.mockImplementationOnce(async (text) => {
-      await delivered.promise;
-      c.fields.set(first.targetContextId, c.fields.get(first.targetContextId)! + text);
-    });
-    final(c.socket, "마지막으로 도착한 전사");
-    await flushPromises();
-    const stopped = c.startFinishing();
-    await c.closeServer();
-    expect(c.actions.captureRefinementTarget).toHaveBeenCalledTimes(1);
-    expect(c.actions.beginRefinement).not.toHaveBeenCalled();
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-    delivered.resolve();
-    await c.refining.promise;
-    expect(c.auth.postEdit.mock.calls[0]?.[0]).toBe("직접 입력한 메모\n마지막으로 도착한 전사 ");
-    c.refinement.resolve("직접 입력한 메모\n마지막으로 도착한 전사.");
-    await stopped;
-    expect(c.state.locked).toBeNull();
-  });
-
-  it("releases an empty field without calling the model", async () => {
-    const c = await setup();
-    c.fields.set(first.targetContextId, "  \n");
-    const stopped = c.startFinishing();
-    await c.closeServer();
-    await stopped;
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-    expect(c.actions.applyRefinement).not.toHaveBeenCalled();
-    expect(c.actions.releaseTarget).toHaveBeenCalledExactlyOnceWith(first.targetContextId);
-    expect(c.state.locked).toBeNull();
-    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "read", outcome: "empty" });
-  });
-
-  it("reports unchanged model output without rewriting the field and retains the result after transient UI reset", async () => {
-    const c = await setup();
-    const statuses: unknown[] = [];
-    c.controller.on("refinement-status", (status) => statuses.push(status));
-    vi.useFakeTimers();
+    c.actions.insertText.mockRejectedValueOnce(new Error("Captured field is unavailable"));
+    final(c.socket, "말한 내용");
     const stopped = c.startFinishing();
     await c.closeServer();
     await c.refining.promise;
-    c.refinement.resolve(c.fields.get(first.targetContextId)!);
+    c.refinement.resolve("정리한 내용");
     await stopped;
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(c.actions.applyRefinement).not.toHaveBeenCalled();
-    expect(c.controller.getSnapshot()).toMatchObject({
-      postProcessingState: "idle", lastRefinement: { stage: "model", outcome: "unchanged" },
-    });
-    const serialized = JSON.stringify(statuses);
-    expect(serialized).not.toContain("직접 입력한 메모");
-    expect(serialized).not.toContain(DEFAULT_SETTINGS.postEditPrompt);
-    expect(c.state.locked).toBeNull();
-  });
-
-  it("reports field-read failures before any model call", async () => {
-    const c = await setup();
-    c.actions.beginRefinement.mockRejectedValueOnce(new Error("The input field could not be locked."));
-    const stopped = c.startFinishing();
-    await c.closeServer();
-    await stopped;
-    expect(c.auth.postEdit).not.toHaveBeenCalled();
-    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({
-      stage: "read", outcome: "failed", message: "The input field could not be locked.",
-    });
-  });
-
-  it("ignores cancellation events for a different field", async () => {
-    const c = await setup();
-    const stopped = c.startFinishing();
-    await c.closeServer();
-    const signal = await c.refining.promise;
-    c.actions.emit("refinement-cancelled", second.targetContextId);
-    expect(signal.aborted).toBe(false);
-    c.refinement.resolve("보정한 메모");
-    await stopped;
-    expect(c.fields.get(first.targetContextId)).toBe("보정한 메모");
+    expect(c.actions.insertText).toHaveBeenCalledTimes(1);
+    expect(c.controller.getSnapshot().lastRefinement).toMatchObject({ stage: "apply", outcome: "failed" });
   });
 });

@@ -85,7 +85,7 @@ export function buildPostEditRequest(
       role: "user",
       content: [{
         type: "input_text",
-        text: `<field_text>${escapeXml(text)}</field_text>`,
+        text: `<dictation_text>${escapeXml(text)}</dictation_text>`,
       }],
     }],
     tools: [],

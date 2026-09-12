@@ -218,6 +218,12 @@ kbd span {
   -webkit-app-region: drag;
 }
 
+.popover-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .compact-status {
   display: flex;
   align-items: center;

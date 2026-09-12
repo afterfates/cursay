@@ -66,7 +66,7 @@ const OVERLAY_HTML = `<!doctype html>
 .connecting .bar,.correcting .bar,.processing .bar{height:4px!important;animation:process .75s ease-in-out infinite}.connecting .bar:nth-child(2n),.correcting .bar:nth-child(2n),.processing .bar:nth-child(2n){animation-delay:.12s}.post-success .bar,.done .bar{height:4px!important;background:#75b17d}.post-timeout .bar,.post-failed .bar,.error .bar,.target-invalid .bar{height:4px!important;background:#ef8a7d}
 @keyframes process{0%,100%{opacity:.35;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}}
 </style></head><body><div id="pill" class="pill connecting target-none" role="status" aria-label="Connecting"><div class="target" aria-hidden="true"><img id="target-icon" alt=""><span id="target-fallback" class="target-fallback">•</span></div><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><div class="copy"><span id="mode" class="mode">Follow</span><span>·</span><span id="detail" class="detail">Current cursor</span></div><span id="status" class="status">Connecting…</span><span id="key" class="key">Fn</span></div>
-<script>(function(){var pill=document.getElementById('pill');var icon=document.getElementById('target-icon');var fallback=document.getElementById('target-fallback');var modeLabel=document.getElementById('mode');var detail=document.getElementById('detail');var status=document.getElementById('status');var key=document.getElementById('key');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='connecting';var binding='none';var noiseFloor=.015;var correctionStartedAt=0;var correctionTimer=0;var staticStatus='Connecting…';function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.72'})}function stopClock(){if(correctionTimer)clearInterval(correctionTimer);correctionTimer=0;correctionStartedAt=0}function updateStatus(){if(mode==='correcting'&&correctionStartedAt>0){status.textContent='Refining · '+(Math.max(0,Date.now()-correctionStartedAt)/1000).toFixed(1)+'s'}else{status.textContent=staticStatus}}window.setOverlayState=function(value){var previous=mode;mode=value.mode;binding=value.binding||'none';var pinned=value.targetMode==='pinned';pill.className='pill '+mode+' target-'+binding+(pinned?' is-pinned':'');modeLabel.textContent=pinned?'Pin':'Follow';detail.textContent=pinned?(value.displayName||'Pinned field'):'Current cursor';key.textContent=pinned?'Control + Fn':'Fn';var name=value.displayName||'Pinned field';var image=typeof value.iconDataUrl==='string'&&value.iconDataUrl.indexOf('data:image/png;base64,')===0?value.iconDataUrl:'';if(image)icon.setAttribute('src',image);else icon.removeAttribute('src');fallback.textContent=Array.from(name)[0]||'•';staticStatus=value.statusText||'Working…';var startedAt=Number(value.startedAt)||0;if(mode==='correcting'&&startedAt>0){if(correctionStartedAt!==startedAt){stopClock();correctionStartedAt=startedAt;correctionTimer=setInterval(updateStatus,100)}updateStatus()}else{stopClock();updateStatus()}pill.setAttribute('aria-label',(pinned?'Pin':'Follow')+' '+mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=(mode==='listening'||mode==='continuous')&&binding!=='invalid';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if((mode!=='listening'&&mode!=='continuous')||binding==='invalid')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(15*sample))+'px';bar.style.opacity=String(.72+.28*sample)})};reset()})();</script></body></html>`;
+<script>(function(){var pill=document.getElementById('pill');var icon=document.getElementById('target-icon');var fallback=document.getElementById('target-fallback');var modeLabel=document.getElementById('mode');var detail=document.getElementById('detail');var status=document.getElementById('status');var key=document.getElementById('key');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='connecting';var binding='none';var noiseFloor=.015;var correctionStartedAt=0;var correctionTimer=0;var staticStatus='Connecting…';function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.72'})}function stopClock(){if(correctionTimer)clearInterval(correctionTimer);correctionTimer=0;correctionStartedAt=0}function updateStatus(){if(mode==='correcting'&&correctionStartedAt>0){status.textContent='Refining · '+(Math.max(0,Date.now()-correctionStartedAt)/1000).toFixed(1)+'s · Fn to cancel'}else{status.textContent=staticStatus}}window.setOverlayState=function(value){var previous=mode;mode=value.mode;binding=value.binding||'none';var pinned=value.targetMode==='pinned';pill.className='pill '+mode+' target-'+binding+(pinned?' is-pinned':'');modeLabel.textContent=pinned?'Pin':value.refine?'Refine':'Follow';detail.textContent=pinned?(value.displayName||'Pinned field'):value.refine?'Release to insert':'Current cursor';key.textContent=pinned?'Control + Fn':'Fn';var name=value.displayName||'Pinned field';var image=typeof value.iconDataUrl==='string'&&value.iconDataUrl.indexOf('data:image/png;base64,')===0?value.iconDataUrl:'';if(image)icon.setAttribute('src',image);else icon.removeAttribute('src');fallback.textContent=Array.from(name)[0]||'•';staticStatus=value.statusText||'Working…';var startedAt=Number(value.startedAt)||0;if(mode==='correcting'&&startedAt>0){if(correctionStartedAt!==startedAt){stopClock();correctionStartedAt=startedAt;correctionTimer=setInterval(updateStatus,100)}updateStatus()}else{stopClock();updateStatus()}pill.setAttribute('aria-label',(pinned?'Pin':'Follow')+' '+mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=(mode==='listening'||mode==='continuous')&&binding!=='invalid';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if((mode!=='listening'&&mode!=='continuous')||binding==='invalid')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(15*sample))+'px';bar.style.opacity=String(.72+.28*sample)})};reset()})();</script></body></html>`;
 
 
 function getHelperAppPath(): string {
@@ -180,6 +180,7 @@ function renderPushToTalkOverlay(value: {
     void overlay.webContents.executeJavaScript(
       `window.setOverlayState(${JSON.stringify({
         ...value,
+        refine: expected.mode === "fn-hold" && expected.targetMode === "live",
         targetMode: value.targetMode ?? expected.targetMode,
         binding: value.binding ?? expected.targetBinding,
         displayName: value.displayName ?? expected.targetDisplayName,
@@ -242,6 +243,10 @@ function handlePushToTalk(event: PushToTalkEvent): void {
     if (!controller?.getSnapshot().settings.onboardingComplete) return;
     let preparedEvent = event;
     const capture = captureCoordinator.getState();
+    if (event.state === "down" && capture.phase === "stopping") {
+      controller.cancelPendingAction("Refinement was cancelled with Fn. Nothing was inserted.");
+      return;
+    }
     if (
       event.state === "down" &&
       event.targetMode === "pinned" &&
@@ -343,13 +348,21 @@ function updateCaptureOverlay(state: CaptureState): void {
   clearOverlayHideTimer();
   if (state.phase === "idle" || state.phase === "stopping") {
     overlayMicrophoneLevel = 0;
-    const refinement = controller?.getSnapshot().postProcessingState;
-    if (refinement === "failed" || refinement === "timed-out") {
+    const snapshot = controller?.getSnapshot();
+    const refinement = snapshot?.postProcessingState;
+    if (snapshot?.postProcessing) {
+      renderPushToTalkOverlay({
+        mode: "correcting", targetMode: "live", statusText: "REFINING · Fn TO CANCEL",
+        startedAt: snapshot.postProcessingStartedAt,
+      }, state);
+    } else if (refinement === "failed" || refinement === "timed-out") {
       renderPushToTalkOverlay({
         mode: refinement === "failed" ? "post-failed" : "post-timeout",
         targetMode: state.targetMode,
         statusText: refinement === "failed" ? "REFINE FAILED" : "REFINE TIMEOUT",
       }, state);
+    } else if (state.phase === "stopping" && state.mode === "fn-hold" && state.targetMode === "live") {
+      renderPushToTalkOverlay({ mode: "processing", targetMode: "live", statusText: "FINISHING TRANSCRIPTION" }, state);
     } else {
       pushToTalkOverlay?.hide();
     }
@@ -385,6 +398,7 @@ function updateCaptureOverlay(state: CaptureState): void {
 }
 
 function broadcastCaptureState(state: CaptureState): void {
+  controller?.setCaptureState(state);
   if (state.phase === "stopping") {
     if (state.error) void controller?.stop();
     else if (preparedFinishSessionId !== state.sessionId) {
@@ -530,7 +544,7 @@ function togglePopover(): void {
 async function createPopoverWindow(): Promise<void> {
   popoverWindow = new BrowserWindow({
     width: 360,
-    height: 438,
+    height: 510,
     show: false,
     frame: false,
     transparent: true,
@@ -618,6 +632,9 @@ function registerIpc(): void {
     }
     if (action === "start" && !controller?.getSnapshot().settings.onboardingComplete) {
       throw new Error("Complete onboarding before starting voice capture.");
+    }
+    if (action === "stop" && captureCoordinator.getState().phase === "stopping") {
+      controller?.cancelPendingAction("Refinement was cancelled. Nothing was inserted.");
     }
     return captureCoordinator.request(action);
   });

@@ -91,11 +91,12 @@ export function Onboarding({ snapshot, setSnapshot }: OnboardingProps) {
             <div className="welcome-copy">
               <span className="onboarding-kicker">VOICE INPUT, WHEREVER YOU TYPE</span>
               <h1>Say it.<br />It lands.</h1>
-              <p>Cursay writes wherever your cursor is, or keeps one field pinned while you move between applications.</p>
+              <p>Hold Fn to record, refine, and insert on release. Tap Fn for live input, or pin one field while you move between applications.</p>
             </div>
             <div className="shortcut-explainer">
-              <ShortcutCard kind="follow" title="Follow" description="Moves with your cursor" shortcut="Fn" />
-              <ShortcutCard kind="pin" title="Pin" description="Stays in one field" shortcut={<>Control <span>+</span> Fn</>} />
+              <ShortcutCard kind="follow" title="Refine" description="Insert after you release" shortcut="Hold Fn" />
+              <ShortcutCard kind="follow" title="Follow" description="Live input at your cursor" shortcut="Tap Fn" />
+              <ShortcutCard kind="pin" title="Pin" description="Live input in one field" shortcut={<>Control <span>+</span> Fn</>} />
             </div>
           </div>
         )}
@@ -145,7 +146,7 @@ export function Onboarding({ snapshot, setSnapshot }: OnboardingProps) {
             <OnboardingMark />
             <span className="onboarding-kicker">SETUP COMPLETE</span>
             <h1>Ready when you are.</h1>
-            <p><kbd>Fn</kbd> follows the current cursor. <kbd>Control + Fn</kbd> keeps the starting field pinned.</p>
+            <p>Hold <kbd>Fn</kbd> to refine on release. Tap <kbd>Fn</kbd> for live input. <kbd>Control + Fn</kbd> pins live input to one field.</p>
           </div>
         )}
       </section>
