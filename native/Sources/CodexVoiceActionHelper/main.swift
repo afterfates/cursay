@@ -4,7 +4,7 @@ import Foundation
 import Network
 import QuartzCore
 
-private let helperVersion = "0.6.19"
+private let helperVersion = "0.6.20"
 private let maximumRequestAgeMs: Double = 5_000
 private let refinementPasteEventTag: Int64 = 0x435552534159
 private var functionKeyMonitorAvailable = false
@@ -976,23 +976,8 @@ private func insertTextIntoCapturedTarget(
     target: CapturedTarget,
     element: AXUIElement
 ) -> Bool {
-    var expected: String?
-    if target.frozen, let value = editableTextValue(element),
-       let range = editableSelectedTextRange(element), range.location >= 0, range.length >= 0,
-       range.location + range.length <= (value as NSString).length {
-        expected = (value as NSString).replacingCharacters(in: NSRange(location: range.location, length: range.length), with: text)
-    }
-    let inserted = dispatchTextIntoCapturedTarget(text, target: target, element: element)
-    guard inserted, let expected else { return inserted }
-    // Refine must read the field after the renderer has applied the final keystrokes.
-    for _ in 0..<200 {
-        usleep(5_000)
-        if editableTextValue(element) == expected { return true }
-    }
-    return false
-}
-
-private func dispatchTextIntoCapturedTarget(_ text: String, target: CapturedTarget, element: AXUIElement) -> Bool {
+    // A frozen target fixes the destination. Its cached AXValue must not veto
+    // an acknowledged insertion or a successful event dispatch.
     let foregroundPid = dispatchPid(for: target)
     let focused = focusedEditableElement(in: AXUIElementCreateApplication(target.pid), expectedPid: target.pid)
     let frozenNeedsTargetedDelivery = target.frozen && !(foregroundPid == nil && focused.map { CFEqual($0, element) } == true)
