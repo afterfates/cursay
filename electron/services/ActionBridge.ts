@@ -28,6 +28,23 @@ interface HelperResponse {
   error?: string;
 }
 
+export interface CapturedField {
+  targetBundleId: string;
+  targetContextId: string;
+}
+
+export function parseRefinementCancellation(value: unknown, now = Date.now()): string | null {
+  if (!value || typeof value !== "object") return null;
+  const event = value as { type?: unknown; targetContextId?: unknown; timestampMs?: unknown };
+  return event.type === "refinementCancelled" &&
+    typeof event.targetContextId === "string" &&
+    TARGET_CONTEXT_PATTERN.test(event.targetContextId) &&
+    typeof event.timestampMs === "number" &&
+    Number.isFinite(event.timestampMs) &&
+    Math.abs(now - event.timestampMs) <= 5_000
+    ? event.targetContextId.toLowerCase() : null;
+}
+
 interface HelperFunctionKeyEvent {
   type: "functionKey";
   state: "down" | "up";
@@ -199,7 +216,11 @@ export class ActionBridge extends EventEmitter {
     }
   }
 
-  async captureTarget(): Promise<{
+  async captureRefinementTarget(): Promise<CapturedField> {
+    return this.captureTarget(true);
+  }
+
+  async captureTarget(frozen = false): Promise<{
     targetBundleId: string;
     targetContextId: string;
     targetDisplayName: string | null;
@@ -207,7 +228,7 @@ export class ActionBridge extends EventEmitter {
     targetBinding: "foreground";
   }> {
     const response = await this.request({
-      type: "captureTarget",
+      type: frozen ? "captureRefinementTarget" : "captureTarget",
       timestampMs: Date.now(),
     });
     if (
@@ -255,6 +276,41 @@ export class ActionBridge extends EventEmitter {
       timestampMs: Date.now(),
     });
     if (!response.ok) throw new Error(response.error ?? "Text insertion was blocked.");
+  }
+
+  async beginRefinement(target: CapturedField): Promise<string> {
+    const response = await this.request({
+      type: "beginRefinement",
+      targetBundleIds: [target.targetBundleId],
+      targetContextId: target.targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok || typeof response.text !== "string") {
+      throw new Error(response.error ?? "The input field could not be locked for Refine.");
+    }
+    return response.text;
+  }
+
+  async applyRefinement(target: CapturedField, expectedText: string, text: string): Promise<void> {
+    if (text.length > 50_000) throw new Error("The refined field exceeds 50,000 characters. Your text was kept.");
+    const response = await this.request({
+      type: "applyRefinement",
+      text,
+      expectedText,
+      targetBundleIds: [target.targetBundleId],
+      targetContextId: target.targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok) throw new Error(response.error ?? "Refine could not update the input field.");
+  }
+
+  async endRefinement(target: CapturedField): Promise<void> {
+    const response = await this.request({
+      type: "endRefinement",
+      targetContextId: target.targetContextId,
+      timestampMs: Date.now(),
+    });
+    if (!response.ok) throw new Error(response.error ?? "The input field could not be unlocked.");
   }
 
   async readText(
@@ -331,6 +387,7 @@ export class ActionBridge extends EventEmitter {
     socket?.destroy();
     server?.close();
     this.rejectPending("Action helper restarted.");
+    if (socket) this.emit("disconnected");
     await new Promise((resolve) => setTimeout(resolve, 180));
   }
 
@@ -461,6 +518,11 @@ export class ActionBridge extends EventEmitter {
       if (!line) continue;
       try {
         const message = JSON.parse(line) as HelperResponse | HelperBridgeEvent;
+        const refinementCancelled = parseRefinementCancellation(message);
+        if (refinementCancelled) {
+          this.emit("refinement-cancelled", refinementCancelled);
+          continue;
+        }
         const event = parsePushToTalkBridgeEvent(message);
         if (event) {
           this.emit("push-to-talk", event);
@@ -491,6 +553,7 @@ export class ActionBridge extends EventEmitter {
     this.socket = null;
     this.responseBuffer = "";
     this.rejectPending("Action helper disconnected.");
+    this.emit("disconnected");
   }
 
   private rejectPending(message: string): void {

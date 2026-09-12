@@ -455,8 +455,8 @@ function SettingsView({
             <h2>Refine</h2>
             <section className="settings-card refine-setting">
               <div className="refine-toggle-row">
-                <span><strong>Refine each utterance</strong><small>Correct transcription before insertion. Voice commands stay independent.</small></span>
-                <Toggle checked={snapshot.settings.postEditEnabled} onClick={() => void run(() => getVoiceApi().updateSettings({ postEditEnabled: !snapshot.settings.postEditEnabled }))} label="Refine each utterance" />
+                <span><strong>Refine when you finish</strong><small>Polish the entire focused field when recording ends.</small></span>
+                <Toggle checked={snapshot.settings.postEditEnabled} onClick={() => void run(() => getVoiceApi().updateSettings({ postEditEnabled: !snapshot.settings.postEditEnabled }))} label="Refine when you finish" />
               </div>
               <div className="refine-options">
                 <label>
@@ -528,9 +528,8 @@ function SettingsView({
 function ManagerApp() {
   const [screen, setScreen] = useState<ManagerScreen>("history");
   const [snapshot, setSnapshot] = useVoiceSnapshot();
-  const capture = useCaptureState();
   const microphone = useMicrophoneBridge();
-  useCaptureExecutor(capture, microphone);
+  useCaptureExecutor(microphone);
 
   useEffect(() => getVoiceApi().onEvent((event) => {
     if (event.type === "navigate") setScreen(event.screen);

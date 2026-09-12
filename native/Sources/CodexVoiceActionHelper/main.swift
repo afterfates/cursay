@@ -2,9 +2,11 @@ import ApplicationServices
 import Cocoa
 import Foundation
 import Network
+import QuartzCore
 
-private let helperVersion = "0.6.18"
+private let helperVersion = "0.6.19"
 private let maximumRequestAgeMs: Double = 5_000
+private let refinementPasteEventTag: Int64 = 0x435552534159
 private var functionKeyMonitorAvailable = false
 private let excludedBundleIds = Set([
     "local.minkyu.CodexVoiceControl",
@@ -15,6 +17,7 @@ private struct Request: Decodable {
     let id: String
     let type: String
     let text: String?
+    let expectedText: String?
     let key: String?
     let modifiers: [String]?
     let targetBundleIds: [String]?
@@ -312,13 +315,17 @@ private func replaceSelectedTextUsingAccessibility(
 
 private func replaceAllTextUsingAccessibility(
     _ text: String,
-    element: AXUIElement
+    element: AXUIElement,
+    expectedText: String? = nil
 ) -> Bool {
     guard let current = editableTextValue(element),
+          expectedText == nil || current == expectedText,
           attributeIsSettable(element, kAXSelectedTextRangeAttribute as CFString),
           attributeIsSettable(element, kAXSelectedTextAttribute as CFString) else {
         return false
     }
+    if text == current { return true }
+    let previousRange = editableSelectedTextRange(element)
     var range = CFRange(location: 0, length: (current as NSString).length)
     guard let rangeValue = AXValueCreate(.cfRange, &range),
           AXUIElementSetAttributeValue(
@@ -329,12 +336,28 @@ private func replaceAllTextUsingAccessibility(
         return false
     }
     usleep(5_000)
+    guard editableTextValue(element) == current else {
+        if var previousRange, let value = AXValueCreate(.cfRange, &previousRange) {
+            _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value)
+        }
+        return false
+    }
     let accepted = AXUIElementSetAttributeValue(
         element,
         kAXSelectedTextAttribute as CFString,
         text as CFString
     ) == .success
-    return accepted && waitForTextValueChange(from: current, element: element)
+    guard accepted else {
+        if var previousRange, let value = AXValueCreate(.cfRange, &previousRange) {
+            _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value)
+        }
+        return false
+    }
+    for _ in 0..<40 {
+        usleep(5_000)
+        if editableTextValue(element) == text { return true }
+    }
+    return false
 }
 
 private func postUnicodeEvent(
@@ -439,6 +462,7 @@ private final class CapturedTarget {
     let pid: pid_t
     let displayName: String
     let bundlePath: String?
+    let frozen: Bool
     private let runningApplication: NSRunningApplication
     private let applicationElement: AXUIElement
     private var editableElement: AXUIElement
@@ -451,7 +475,7 @@ private final class CapturedTarget {
     private var insertionFailedDuringRebind = false
     private var onBindingChange: ((TargetBindingSnapshot) -> Void)?
 
-    init(application: NSRunningApplication, bundleId: String, pid: pid_t, element: AXUIElement) {
+    init(application: NSRunningApplication, bundleId: String, pid: pid_t, element: AXUIElement, frozen: Bool = false) {
         self.runningApplication = application
         self.bundleId = bundleId
         self.pid = pid
@@ -459,6 +483,7 @@ private final class CapturedTarget {
         self.bundlePath = application.bundleURL?.path
         self.applicationElement = AXUIElementCreateApplication(pid)
         self.editableElement = element
+        self.frozen = frozen
         _ = AXUIElementSetMessagingTimeout(applicationElement, 0.8)
         _ = AXUIElementSetMessagingTimeout(editableElement, 0.8)
     }
@@ -466,6 +491,7 @@ private final class CapturedTarget {
     var bindingState: TargetBindingState { binding }
 
     func startObserving(onBindingChange: @escaping (TargetBindingSnapshot) -> Void) {
+        guard !frozen else { return }
         self.onBindingChange = onBindingChange
         installAccessibilityObserver()
 
@@ -823,6 +849,9 @@ private final class CapturedTarget {
             markInvalid(.processTerminated)
             return nil
         }
+        if frozen {
+            return isEditableElement(editableElement, expectedPid: pid) ? editableElement : nil
+        }
         if isTargetFrontmost() {
             guard let focused = waitForFocusedEditableElement(
                 in: applicationElement,
@@ -870,7 +899,7 @@ private final class TargetRegistry {
     private var targets: [String: CapturedTarget] = [:]
     var onBindingChange: ((TargetBindingSnapshot) -> Void)?
 
-    func captureFrontmost() -> CapturedTarget? {
+    func captureFrontmost(frozen: Bool = false) -> CapturedTarget? {
         guard trusted(prompt: false),
               let application = NSWorkspace.shared.frontmostApplication,
               let bundleId = application.bundleIdentifier,
@@ -890,7 +919,8 @@ private final class TargetRegistry {
             application: application,
             bundleId: bundleId,
             pid: pid,
-            element: element
+            element: element,
+            frozen: frozen
         )
         captured.startObserving { [weak self] snapshot in
             self?.onBindingChange?(snapshot)
@@ -946,7 +976,27 @@ private func insertTextIntoCapturedTarget(
     target: CapturedTarget,
     element: AXUIElement
 ) -> Bool {
-    guard let backgroundPid = dispatchPid(for: target) else {
+    var expected: String?
+    if target.frozen, let value = editableTextValue(element),
+       let range = editableSelectedTextRange(element), range.location >= 0, range.length >= 0,
+       range.location + range.length <= (value as NSString).length {
+        expected = (value as NSString).replacingCharacters(in: NSRange(location: range.location, length: range.length), with: text)
+    }
+    let inserted = dispatchTextIntoCapturedTarget(text, target: target, element: element)
+    guard inserted, let expected else { return inserted }
+    // Refine must read the field after the renderer has applied the final keystrokes.
+    for _ in 0..<200 {
+        usleep(5_000)
+        if editableTextValue(element) == expected { return true }
+    }
+    return false
+}
+
+private func dispatchTextIntoCapturedTarget(_ text: String, target: CapturedTarget, element: AXUIElement) -> Bool {
+    let foregroundPid = dispatchPid(for: target)
+    let focused = focusedEditableElement(in: AXUIElementCreateApplication(target.pid), expectedPid: target.pid)
+    let frozenNeedsTargetedDelivery = target.frozen && !(foregroundPid == nil && focused.map { CFEqual($0, element) } == true)
+    guard let backgroundPid = frozenNeedsTargetedDelivery ? target.pid : foregroundPid else {
         let inserted = postUnicode(text)
         if inserted { target.didInsertText(into: element) }
         else { target.didFailInsertion() }
@@ -988,6 +1038,459 @@ private func insertTextIntoCapturedTarget(
     return true
 }
 
+private func elementRectangle(_ element: AXUIElement) -> CGRect? {
+    var positionValue: CFTypeRef?
+    var sizeValue: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue) == .success,
+          AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue) == .success,
+          let positionValue, let sizeValue,
+          CFGetTypeID(positionValue) == AXValueGetTypeID(),
+          CFGetTypeID(sizeValue) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(unsafeBitCast(positionValue, to: AXValue.self), .cgPoint, &point),
+          AXValueGetValue(unsafeBitCast(sizeValue, to: AXValue.self), .cgSize, &size),
+          point.x.isFinite, point.y.isFinite, size.width.isFinite, size.height.isFinite,
+          size.width > 0, size.height > 0 else { return nil }
+    return CGRect(origin: point, size: size)
+}
+
+private func elementWindow(_ element: AXUIElement) -> AXUIElement? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &value) == .success,
+          let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(value, to: AXUIElement.self)
+}
+
+private func refinableField(_ element: AXUIElement) -> Bool {
+    var subrole: CFTypeRef?
+    _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+    guard subrole as? String != "AXSecureTextField" else { return false }
+    return attributeIsSettable(element, kAXSelectedTextRangeAttribute as CFString) &&
+        attributeIsSettable(element, kAXSelectedTextAttribute as CFString)
+}
+
+private final class RefinementPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class RefinementCover: NSView {
+    private let badge = NSView()
+    private let spinner = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "Refining…")
+    private let cancel = NSButton()
+    private let sweep = CAGradientLayer()
+    var onCancel: (() -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1.5
+        sweep.colors = [NSColor.clear.cgColor, NSColor.systemPurple.withAlphaComponent(0.13).cgColor, NSColor.clear.cgColor]
+        sweep.startPoint = CGPoint(x: 0, y: 0.5)
+        sweep.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.addSublayer(sweep)
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 14
+        badge.layer?.shadowColor = NSColor.black.cgColor
+        badge.layer?.shadowOpacity = 0.10
+        badge.layer?.shadowRadius = 8
+        addSubview(badge)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.startAnimation(nil)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byClipping
+        label.maximumNumberOfLines = 1
+        cancel.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Cancel refinement")
+        cancel.isBordered = false
+        cancel.bezelStyle = .circular
+        cancel.target = self
+        cancel.action = #selector(cancelPressed)
+        cancel.toolTip = "Cancel refinement (Esc)"
+        cancel.setAccessibilityLabel("Cancel refinement")
+        badge.addSubview(spinner)
+        badge.addSubview(label)
+        badge.addSubview(cancel)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Refining input. Editing is paused.")
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func viewDidChangeEffectiveAppearance() { updateColors() }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.38).cgColor
+            layer?.borderColor = NSColor.systemPurple.withAlphaComponent(0.55).cgColor
+            badge.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.97).cgColor
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let height = min(30, bounds.height)
+        let width = min(160, bounds.width)
+        badge.frame = NSRect(x: (bounds.width - width) / 2, y: (bounds.height - height) / 2, width: width, height: height)
+        spinner.frame = NSRect(x: 10, y: (height - 16) / 2, width: 16, height: 16)
+        cancel.frame = NSRect(x: width - 28, y: (height - 22) / 2, width: 22, height: 22)
+        label.frame = NSRect(x: 34, y: (height - 16) / 2, width: max(0, width - 66), height: 16)
+        label.isHidden = width < 100
+        sweep.frame = bounds
+        let motion = CABasicAnimation(keyPath: "transform.translation.x")
+        motion.fromValue = -bounds.width
+        motion.toValue = bounds.width
+        motion.duration = 1.8
+        motion.repeatCount = .infinity
+        sweep.add(motion, forKey: "refinementSweep")
+    }
+
+    @objc private func cancelPressed() { onCancel?() }
+}
+
+private final class RefinementKeyboardFilter {
+    private let pid: pid_t
+    private let onCancel: () -> Void
+    private let stateLock = NSLock()
+    private var blocked = true
+    private var eventTap: CFMachPort?
+    private var runLoop: CFRunLoop?
+    private var thread: Thread?
+
+    init(pid: pid_t, onCancel: @escaping () -> Void) {
+        self.pid = pid
+        self.onCancel = onCancel
+    }
+
+    func setBlocked(_ value: Bool) {
+        stateLock.lock()
+        blocked = value
+        stateLock.unlock()
+    }
+
+    func start() -> Bool {
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+        guard let tap = CGEvent.tapCreateForPid(pid: pid, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask, callback: { _, type, event, reference in
+                guard let reference else { return Unmanaged.passUnretained(event) }
+                let filter = Unmanaged<RefinementKeyboardFilter>.fromOpaque(reference).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    DispatchQueue.main.async { filter.onCancel() }
+                    return Unmanaged.passUnretained(event)
+                }
+                if event.getIntegerValueField(.eventSourceUserData) == refinementPasteEventTag,
+                   event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) {
+                    return Unmanaged.passUnretained(event)
+                }
+                filter.stateLock.lock()
+                let blocked = filter.blocked
+                filter.stateLock.unlock()
+                guard blocked else { return Unmanaged.passUnretained(event) }
+                let key = event.getIntegerValueField(.keyboardEventKeycode)
+                if key == 53 {
+                    if type == .keyDown { DispatchQueue.main.async { filter.onCancel() } }
+                    return nil
+                }
+                if event.flags.contains(.maskCommand), [48, 49, 4, 12, 13, 50].contains(key) {
+                    return Unmanaged.passUnretained(event)
+                }
+                return nil
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        eventTap = tap
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [self] in
+            let loop = CFRunLoopGetCurrent()
+            stateLock.lock()
+            runLoop = loop
+            stateLock.unlock()
+            CFRunLoopAddSource(loop, source, .commonModes)
+            ready.signal()
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(loop, source, .commonModes)
+        }
+        thread.name = "Cursay field input lock"
+        self.thread = thread
+        thread.start()
+        guard ready.wait(timeout: .now() + 1) == .success else { stop(); return false }
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
+    }
+
+    func stop() {
+        if let eventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+            CFMachPortInvalidate(eventTap)
+        }
+        eventTap = nil
+        stateLock.lock()
+        let loop = runLoop
+        runLoop = nil
+        stateLock.unlock()
+        if let loop { CFRunLoopStop(loop) }
+        thread = nil
+    }
+}
+
+private final class RefinementFieldLock {
+    var onCancel: ((String) -> Void)?
+    private var target: CapturedTarget?
+    private var element: AXUIElement?
+    private var originalText: String?
+    private var panel: RefinementPanel?
+    private var keyboardFilter: RefinementKeyboardFilter?
+    private var observer: AXObserver?
+    private var timer: Timer?
+    private var deadline = Date.distantPast
+    private var fieldIsFocused = false
+    private var windowIsFocused = false
+    private var applying = false
+
+    func begin(target: CapturedTarget, element: AXUIElement) -> (String?, String?) {
+        guard self.target == nil else { return (nil, "Another field is being refined.") }
+        guard target.frozen, refinableField(element), let text = editableTextValue(element) else {
+            return (nil, "This input field does not support Refine. Your text was kept.")
+        }
+        guard text.utf16.count <= 50_000 else {
+            return (nil, "The field exceeds 50,000 characters. Your text was kept.")
+        }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return (text, nil) }
+        guard let frame = visibleFrame(element) else {
+            return (nil, "The input field is no longer visible. Your text was kept.")
+        }
+        self.target = target
+        self.element = element
+        self.originalText = text
+        deadline = Date().addingTimeInterval(40)
+        guard installEventTap() else {
+            end(contextId: target.id)
+            return (nil, "The input field could not be locked. Your text was kept.")
+        }
+        installFocusObserver(pid: target.pid)
+        let panel = RefinementPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "Refining input"
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .transient]
+        let cover = RefinementCover(frame: NSRect(origin: .zero, size: frame.size))
+        cover.autoresizingMask = [.width, .height]
+        cover.onCancel = { [weak self] in self?.cancel() }
+        panel.contentView = cover
+        self.panel = panel
+        refresh()
+        panel.alphaValue = 0
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            panel.animator().alphaValue = 1
+        }
+        timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.refresh() }
+        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        return (text, nil)
+    }
+
+    func apply(contextId: String, expectedText: String, text: String) -> String? {
+        guard let target, target.id == contextId, let element,
+              originalText == expectedText, target.resolveElement() != nil,
+              Date() < deadline else { return "Refinement expired. Your text was kept." }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.utf16.count <= 50_000 else { return "Refine returned an invalid field." }
+        guard editableTextValue(element) == expectedText else {
+            return "The field changed while refining. Your changes were kept."
+        }
+        applying = true
+        let previousRange = editableSelectedTextRange(element)
+        defer {
+            if editableTextValue(element) == expectedText,
+               var previousRange, let value = AXValueCreate(.cfRange, &previousRange) {
+                _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value)
+            }
+            applying = false
+            end(contextId: contextId)
+        }
+        guard replaceAllTextUsingAccessibility(text, element: element, expectedText: expectedText) ||
+              pasteReplacement(text, expectedText: expectedText, target: target, element: element) else {
+            return "The refined text could not be applied to this field."
+        }
+        originalText = text
+        return nil
+    }
+
+    private func pasteReplacement(_ text: String, expectedText: String, target: CapturedTarget, element: AXUIElement) -> Bool {
+        guard editableTextValue(element) == expectedText else { return false }
+        let application = AXUIElementCreateApplication(target.pid)
+        let previousFocus = focusedEditableElement(in: application, expectedPid: target.pid)
+        let restoreFocus = previousFocus.map { !CFEqual($0, element) } ?? false
+        defer {
+            if restoreFocus, let previousFocus { _ = focusForBackgroundEditing(previousFocus) }
+        }
+        if !target.waitUntilFocused(element, attempts: 1) {
+            guard focusForBackgroundEditing(element), target.waitUntilFocused(element) else { return false }
+        }
+        var range = CFRange(location: 0, length: (expectedText as NSString).length)
+        guard let value = AXValueCreate(.cfRange, &range),
+              AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success else { return false }
+        for _ in 0..<40 {
+            if let selected = editableSelectedTextRange(element), selected.location == 0, selected.length == range.length { break }
+            usleep(5_000)
+        }
+        guard let selected = editableSelectedTextRange(element), selected.location == 0, selected.length == range.length,
+              editableTextValue(element) == expectedText, target.waitUntilFocused(element, attempts: 1) else { return false }
+
+        // A normal paste reaches controlled editors that ignore AXSelectedText.
+        // Restore every clipboard representation unless the user copied something newer.
+        let pasteboard = NSPasteboard.general
+        let originalPasteCount = pasteboard.changeCount
+        let saved = (pasteboard.pasteboardItems ?? []).map { item -> NSPasteboardItem in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
+        }
+        guard pasteboard.changeCount == originalPasteCount else { return false }
+        pasteboard.clearContents()
+        guard pasteboard.setString(text, forType: .string) else {
+            pasteboard.writeObjects(saved)
+            return false
+        }
+        let pasteCount = pasteboard.changeCount
+        defer {
+            if pasteboard.changeCount == pasteCount {
+                pasteboard.clearContents()
+                if !saved.isEmpty { pasteboard.writeObjects(saved) }
+            }
+        }
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else { return false }
+        guard editableTextValue(element) == expectedText, target.waitUntilFocused(element, attempts: 1),
+              let finalRange = editableSelectedTextRange(element), finalRange.location == 0,
+              finalRange.length == range.length else { return false }
+        for event in [down, up] {
+            event.flags = .maskCommand
+            event.setIntegerValueField(.eventSourceUserData, value: refinementPasteEventTag)
+            event.postToPid(target.pid)
+        }
+        for _ in 0..<160 {
+            usleep(5_000)
+            if editableTextValue(element) == text { return true }
+        }
+        return false
+    }
+
+    func end(contextId: String?) {
+        guard contextId == nil || contextId == target?.id else { return }
+        timer?.invalidate()
+        timer = nil
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        observer = nil
+        keyboardFilter?.stop()
+        keyboardFilter = nil
+        panel?.orderOut(nil)
+        panel?.close()
+        panel = nil
+        target = nil
+        element = nil
+        originalText = nil
+        fieldIsFocused = false
+        windowIsFocused = false
+    }
+
+    private func cancel() {
+        guard let contextId = target?.id else { return }
+        end(contextId: contextId)
+        onCancel?(contextId)
+    }
+
+    private func visibleFrame(_ element: AXUIElement) -> NSRect? {
+        guard var frame = elementRectangle(element), let primary = NSScreen.screens.first else { return nil }
+        if let window = elementWindow(element), let windowFrame = elementRectangle(window) {
+            frame = frame.intersection(windowFrame)
+        }
+        guard !frame.isNull, frame.width >= 48, frame.height >= 18 else { return nil }
+        let cocoa = NSRect(x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
+        guard NSScreen.screens.contains(where: { $0.frame.intersects(cocoa) }) else { return nil }
+        return cocoa
+    }
+
+    private func refresh() {
+        guard let target, let element else { return }
+        guard Date() < deadline, target.resolveElement() != nil,
+              let frame = visibleFrame(element) else { cancel(); return }
+        if !applying, editableTextValue(element) != originalText { cancel(); return }
+        refreshFocus()
+        if windowIsFocused {
+            if panel?.frame != frame { panel?.setFrame(frame, display: true) }
+            if panel?.isVisible != true { panel?.orderFrontRegardless() }
+        } else {
+            panel?.orderOut(nil)
+        }
+    }
+
+    private func refreshFocus() {
+        guard let target, let element else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+        let appElement = AXUIElementCreateApplication(target.pid)
+        _ = AXUIElementSetMessagingTimeout(appElement, 0.1)
+        let focused = focusedEditableElement(in: appElement, expectedPid: target.pid)
+        fieldIsFocused = focused.map { CFEqual($0, element) } ?? false
+        keyboardFilter?.setBlocked(fieldIsFocused)
+        var focusedWindow: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindow)
+        if let window = elementWindow(element), let focusedWindow {
+            windowIsFocused = frontmost && (fieldIsFocused || CFEqual(window, focusedWindow))
+        } else {
+            windowIsFocused = fieldIsFocused
+        }
+    }
+
+    private func installFocusObserver(pid: pid_t) {
+        var candidate: AXObserver?
+        guard AXObserverCreate(pid, { _, _, _, reference in
+            guard let reference else { return }
+            Unmanaged<RefinementFieldLock>.fromOpaque(reference).takeUnretainedValue().refreshFocus()
+        }, &candidate) == .success, let candidate else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        for name in [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification] {
+            _ = AXObserverAddNotification(candidate, appElement, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+        }
+        observer = candidate
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(candidate), .commonModes)
+    }
+
+    private func installEventTap() -> Bool {
+        guard let target else { return false }
+        let filter = RefinementKeyboardFilter(pid: target.pid) { [weak self] in self?.cancel() }
+        guard filter.start() else { return false }
+        keyboardFilter = filter
+        return true
+    }
+}
+
+private let refinementFieldLock = RefinementFieldLock()
+
 private func handle(_ request: Request) -> Response {
     switch request.type {
     case "status":
@@ -1008,14 +1511,14 @@ private func handle(_ request: Request) -> Response {
             fnMonitorAvailable: functionKeyMonitorAvailable,
             error: nil
         )
-    case "captureTarget":
+    case "captureTarget", "captureRefinementTarget":
         guard trusted(prompt: false) else {
             return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
         }
         if let error = validateFreshness(request.timestampMs) {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
         }
-        guard let target = targetRegistry.captureFrontmost() else {
+        guard let target = targetRegistry.captureFrontmost(frozen: request.type == "captureRefinementTarget") else {
             return Response(id: request.id, ok: false, trusted: true, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "The focused editable field could not be pinned.")
         }
         return Response(
@@ -1031,6 +1534,35 @@ private func handle(_ request: Request) -> Response {
             targetBundlePath: target.bundlePath,
             targetBinding: target.bindingState
         )
+    case "beginRefinement", "applyRefinement":
+        guard trusted(prompt: false) else {
+            return Response(id: request.id, ok: false, error: "Accessibility permission is required.")
+        }
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, error: error)
+        }
+        let resolved = targetRegistry.resolve(contextId: request.targetContextId, allowedBundleIds: request.targetBundleIds)
+        guard let target = resolved.target, target.frozen, let element = resolved.element else {
+            return Response(id: request.id, ok: false, error: resolved.error ?? "The input field is unavailable.")
+        }
+        if request.type == "beginRefinement" {
+            let (text, error) = refinementFieldLock.begin(target: target, element: element)
+            return Response(id: request.id, ok: error == nil, error: error, text: text)
+        }
+        guard let text = request.text, let expected = request.expectedText else {
+            return Response(id: request.id, ok: false, error: "Missing refinement text.")
+        }
+        let error = refinementFieldLock.apply(contextId: target.id, expectedText: expected, text: text)
+        return Response(id: request.id, ok: error == nil, error: error)
+    case "endRefinement":
+        if let error = validateFreshness(request.timestampMs) {
+            return Response(id: request.id, ok: false, error: error)
+        }
+        guard let contextId = request.targetContextId else {
+            return Response(id: request.id, ok: false, error: "Missing refinement target.")
+        }
+        refinementFieldLock.end(contextId: contextId)
+        return Response(id: request.id, ok: true)
     case "insertText":
         guard trusted(prompt: false) else {
             return Response(id: request.id, ok: false, trusted: false, version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: "Accessibility permission is required.")
@@ -1191,6 +1723,7 @@ private func handle(_ request: Request) -> Response {
         if let error = validateFreshness(request.timestampMs) {
             return Response(id: request.id, ok: false, trusted: trusted(prompt: false), version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: error)
         }
+        if let contextId = request.targetContextId { refinementFieldLock.end(contextId: contextId) }
         targetRegistry.release(contextId: request.targetContextId)
         return Response(id: request.id, ok: true, trusted: trusted(prompt: false), version: helperVersion, fnMonitorAvailable: functionKeyMonitorAvailable, error: nil)
     default:
@@ -1320,6 +1853,7 @@ private final class LoopbackBridge {
                 self.receiveNext()
             case .failed, .cancelled:
                 self.startupWatchdog?.cancel()
+                refinementFieldLock.end(contextId: nil)
                 exit(0)
             default:
                 break
@@ -1341,6 +1875,15 @@ private final class LoopbackBridge {
     }
 
     private func startFunctionKeyMonitor() {
+        refinementFieldLock.onCancel = { [weak self] contextId in
+            guard let data = try? JSONSerialization.data(withJSONObject: [
+                "type": "refinementCancelled", "targetContextId": contextId,
+                "timestampMs": Date().timeIntervalSince1970 * 1_000,
+            ]) else { return }
+            var line = data
+            line.append(0x0A)
+            self?.connection.send(content: line, completion: .contentProcessed { _ in })
+        }
         targetRegistry.onBindingChange = { [weak self] snapshot in
             self?.sendTargetBinding(snapshot)
         }
@@ -1387,6 +1930,7 @@ private final class LoopbackBridge {
             }
             if complete || error != nil {
                 self.startupWatchdog?.cancel()
+                refinementFieldLock.end(contextId: nil)
                 self.functionKeyMonitor?.stop()
                 targetRegistry.onBindingChange = nil
                 self.connection.cancel()
@@ -1424,10 +1968,10 @@ private func argumentValue(after flag: String) -> String? {
 if let port = argumentValue(after: "--connect-port"),
    let token = argumentValue(after: "--token") {
     _ = NSApplication.shared
-    NSApp.setActivationPolicy(.prohibited)
+    NSApp.setActivationPolicy(.accessory)
     guard let bridge = LoopbackBridge(portText: port, token: token) else { exit(1) }
     bridge.start()
-    RunLoop.main.run()
+    NSApp.run()
 } else {
     while let line = readLine() {
         autoreleasepool {

@@ -2,7 +2,6 @@ import path from "node:path";
 import {
   app,
   BrowserWindow,
-  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -51,7 +50,7 @@ let pushToTalkOperation: Promise<void> = Promise.resolve();
 const targetIconCache = new Map<string, Promise<string | null>>();
 let overlayHideTimer: NodeJS.Timeout | null = null;
 let overlayMicrophoneLevel = 0;
-const ESCAPE_ACCELERATOR = "Escape";
+let preparedFinishSessionId: number | null = null;
 
 const OVERLAY_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
@@ -67,20 +66,6 @@ const OVERLAY_HTML = `<!doctype html>
 </style></head><body><div id="pill" class="pill connecting target-none" role="status" aria-label="Connecting"><div class="target" aria-hidden="true"><img id="target-icon" alt=""><span id="target-fallback" class="target-fallback">•</span></div><div class="wave" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i></div><div class="copy"><span id="mode" class="mode">Follow</span><span>·</span><span id="detail" class="detail">Current cursor</span></div><span id="status" class="status">Connecting…</span><span id="key" class="key">Fn</span></div>
 <script>(function(){var pill=document.getElementById('pill');var icon=document.getElementById('target-icon');var fallback=document.getElementById('target-fallback');var modeLabel=document.getElementById('mode');var detail=document.getElementById('detail');var status=document.getElementById('status');var key=document.getElementById('key');var bars=Array.from(document.querySelectorAll('.bar'));var history=new Array(bars.length).fill(0);var mode='connecting';var binding='none';var noiseFloor=.015;var correctionStartedAt=0;var correctionTimer=0;var staticStatus='Connecting…';function reset(){history.fill(0);bars.forEach(function(bar){bar.style.height='2px';bar.style.opacity='.72'})}function stopClock(){if(correctionTimer)clearInterval(correctionTimer);correctionTimer=0;correctionStartedAt=0}function updateStatus(){if(mode==='correcting'&&correctionStartedAt>0){status.textContent='Refining · '+(Math.max(0,Date.now()-correctionStartedAt)/1000).toFixed(1)+'s'}else{status.textContent=staticStatus}}window.setOverlayState=function(value){var previous=mode;mode=value.mode;binding=value.binding||'none';var pinned=value.targetMode==='pinned';pill.className='pill '+mode+' target-'+binding+(pinned?' is-pinned':'');modeLabel.textContent=pinned?'Pin':'Follow';detail.textContent=pinned?(value.displayName||'Pinned field'):'Current cursor';key.textContent=pinned?'Control + Fn':'Fn';var name=value.displayName||'Pinned field';var image=typeof value.iconDataUrl==='string'&&value.iconDataUrl.indexOf('data:image/png;base64,')===0?value.iconDataUrl:'';if(image)icon.setAttribute('src',image);else icon.removeAttribute('src');fallback.textContent=Array.from(name)[0]||'•';staticStatus=value.statusText||'Working…';var startedAt=Number(value.startedAt)||0;if(mode==='correcting'&&startedAt>0){if(correctionStartedAt!==startedAt){stopClock();correctionStartedAt=startedAt;correctionTimer=setInterval(updateStatus,100)}updateStatus()}else{stopClock();updateStatus()}pill.setAttribute('aria-label',(pinned?'Pin':'Follow')+' '+mode);var wasLive=previous==='listening'||previous==='continuous';var isLive=(mode==='listening'||mode==='continuous')&&binding!=='invalid';if(isLive&&!wasLive)reset();if(!isLive)bars.forEach(function(bar){bar.style.height='';bar.style.opacity=''})};window.setOverlayLevel=function(input){if((mode!=='listening'&&mode!=='continuous')||binding==='invalid')return;var value=Math.max(0,Math.min(1,Number(input)||0));var follow=value<=noiseFloor+.025?.08:.003;noiseFloor=noiseFloor*(1-follow)+value*follow;noiseFloor=Math.max(0,Math.min(.32,noiseFloor));var voice=Math.max(0,value-noiseFloor-.012)/Math.max(.01,1-noiseFloor);voice=Math.min(1,Math.pow(voice*1.9,.65));var prior=history[history.length-1];var shaped=voice>prior?prior*.22+voice*.78:prior*.7+voice*.3;history.shift();history.push(shaped);bars.forEach(function(bar,index){var sample=history[index];bar.style.height=(2+Math.round(15*sample))+'px';bar.style.opacity=String(.72+.28*sample)})};reset()})();</script></body></html>`;
 
-function updateEscapeCancellationShortcut(snapshot: VoiceSnapshot): void {
-  if (snapshot.postProcessing) {
-    if (!globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
-      globalShortcut.register(ESCAPE_ACCELERATOR, () => {
-        if (!controller?.getSnapshot().postProcessing) return;
-        captureCoordinator.request("stop");
-      });
-    }
-    return;
-  }
-  if (globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
-    globalShortcut.unregister(ESCAPE_ACCELERATOR);
-  }
-}
 
 function getHelperAppPath(): string {
   const bundle = "Codex Voice Control.app";
@@ -108,48 +93,20 @@ function broadcast(snapshot: VoiceSnapshot): void {
   if (snapshot.phase === "error") {
     captureCoordinator.fail(snapshot.error ?? "Voice capture failed.");
   }
-  updateEscapeCancellationShortcut(snapshot);
   const capture = captureCoordinator.getState();
   if (
     snapshot.phase === "connecting" &&
-    capture.phase === "active"
+    capture.phase === "active" &&
+    snapshot.sessionStartedAt !== null
   ) {
     clearOverlayHideTimer();
     renderPushToTalkOverlay({
-      mode: "connecting",
+      mode: capture.mode === "fn-continuous" ? "continuous" : "listening",
       targetMode: capture.targetMode,
       binding: capture.targetBinding,
       displayName: capture.targetDisplayName,
       iconDataUrl: capture.targetIconDataUrl,
       statusText: "RECONNECTING",
-    }, capture);
-  } else if (
-    snapshot.postProcessingState !== "idle" &&
-    (capture.phase === "starting" || capture.phase === "active") &&
-    capture.targetBinding !== "invalid"
-  ) {
-    if (snapshot.postProcessingState === "cancelled") {
-      clearOverlayHideTimer();
-      pushToTalkOverlay?.hide();
-      updateTray(snapshot, capture);
-      return;
-    }
-    const presentation = snapshot.postProcessingState === "correcting"
-      ? { mode: "correcting" as const, statusText: "CORRECTING" }
-      : snapshot.postProcessingState === "timed-out"
-        ? { mode: "post-timeout" as const, statusText: "RAW / TIMEOUT" }
-        : snapshot.postProcessingState === "failed"
-          ? { mode: "post-failed" as const, statusText: "RAW / FAILED" }
-          : { mode: "post-success" as const, statusText: "REFINED" };
-    clearOverlayHideTimer();
-    renderPushToTalkOverlay({
-      mode: presentation.mode,
-      targetMode: capture.targetMode,
-      binding: capture.targetBinding,
-      displayName: capture.targetDisplayName,
-      iconDataUrl: capture.targetIconDataUrl,
-      statusText: presentation.statusText,
-      startedAt: snapshot.postProcessingStartedAt,
     }, capture);
   } else {
     updateCaptureOverlay(capture);
@@ -382,9 +339,18 @@ function handleTargetBinding(event: TargetBindingEvent): void {
 
 function updateCaptureOverlay(state: CaptureState): void {
   clearOverlayHideTimer();
-  if (state.phase === "idle") {
+  if (state.phase === "idle" || state.phase === "stopping") {
     overlayMicrophoneLevel = 0;
-    pushToTalkOverlay?.hide();
+    const refinement = controller?.getSnapshot().postProcessingState;
+    if (refinement === "failed" || refinement === "timed-out") {
+      renderPushToTalkOverlay({
+        mode: refinement === "failed" ? "post-failed" : "post-timeout",
+        targetMode: state.targetMode,
+        statusText: refinement === "failed" ? "REFINE FAILED" : "REFINE TIMEOUT",
+      }, state);
+    } else {
+      pushToTalkOverlay?.hide();
+    }
     return;
   }
 
@@ -405,11 +371,6 @@ function updateCaptureOverlay(state: CaptureState): void {
   }
 
   overlayMicrophoneLevel = 0;
-  if (state.phase === "stopping") {
-    pushToTalkOverlay?.hide();
-    return;
-  }
-
   renderPushToTalkOverlay({
     mode: "error",
     targetMode: state.targetMode,
@@ -423,7 +384,11 @@ function updateCaptureOverlay(state: CaptureState): void {
 
 function broadcastCaptureState(state: CaptureState): void {
   if (state.phase === "stopping") {
-    controller?.cancelPendingAction("Voice capture was stopped.");
+    if (state.error) void controller?.stop();
+    else if (preparedFinishSessionId !== state.sessionId) {
+      preparedFinishSessionId = state.sessionId;
+      controller?.prepareToFinish();
+    }
   }
   if (state.targetContextId) {
     captureTargetContexts.set(state.sessionId, state.targetContextId);
@@ -501,6 +466,8 @@ async function createWindow(showOnReady: boolean): Promise<void> {
       nodeIntegration: false,
       sandbox: true,
       devTools: !app.isPackaged,
+      // This hidden window owns microphone capture and must respond to Fn immediately.
+      backgroundThrottling: false,
     },
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -526,7 +493,7 @@ async function createWindow(showOnReady: boolean): Promise<void> {
 }
 
 function positionPopover(): void {
-  if (!tray || !popoverWindow) return;
+  if (quitting || !tray || tray.isDestroyed() || !popoverWindow || popoverWindow.isDestroyed()) return;
   const trayBounds = tray.getBounds();
   const display = screen.getDisplayNearestPoint({
     x: Math.round(trayBounds.x + trayBounds.width / 2),
@@ -546,7 +513,7 @@ function positionPopover(): void {
 }
 
 function showPopover(): void {
-  if (!popoverWindow) return;
+  if (quitting || !popoverWindow || popoverWindow.isDestroyed()) return;
   positionPopover();
   popoverWindow.show();
   popoverWindow.focus();
@@ -726,6 +693,10 @@ function registerIpc(): void {
     assertMainRenderer(event);
     return controller?.stop();
   });
+  ipcMain.handle("voice:finish-dictation", (event) => {
+    assertMainRenderer(event);
+    return controller?.finishDictation();
+  });
   ipcMain.handle("voice:update-settings", async (_event, patch: SettingsPatch) => {
     if (typeof patch.launchAtLogin === "boolean") {
       if (!app.isPackaged || !loginLaunchAgent) {
@@ -830,14 +801,12 @@ else {
 }
 
 app.on("activate", () => {
+  if (quitting) return;
   if (controller?.getSnapshot().settings.onboardingComplete) showPopover();
   else showWindow("settings");
 });
 app.on("before-quit", () => {
   quitting = true;
-  if (globalShortcut.isRegistered(ESCAPE_ACCELERATOR)) {
-    globalShortcut.unregister(ESCAPE_ACCELERATOR);
-  }
   void controller?.dispose();
 });
 app.on("window-all-closed", () => {

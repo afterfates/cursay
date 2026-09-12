@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   parsePushToTalkBridgeEvent,
+  parseRefinementCancellation,
   parseTargetBindingBridgeEvent,
 } from "../electron/services/ActionBridge";
 
@@ -116,5 +117,16 @@ describe("target-binding bridge event", () => {
       reason: "process-terminated",
       timestampMs: 1_000,
     }, 7_000)).toBeNull();
+  });
+});
+
+
+describe("field refinement cancellation event", () => {
+  const event = { type: "refinementCancelled", targetContextId: "123e4567-e89b-42d3-a456-426614174000", timestampMs: 10_000 };
+  it("requires a fresh, valid field context", () => {
+    expect(parseRefinementCancellation(event, 10_001)).toBe(event.targetContextId);
+    expect(parseRefinementCancellation(event, 15_001)).toBeNull();
+    expect(parseRefinementCancellation({ ...event, targetContextId: "any-field" }, 10_001)).toBeNull();
+    expect(parseRefinementCancellation({ ...event, timestampMs: NaN }, 10_001)).toBeNull();
   });
 });
